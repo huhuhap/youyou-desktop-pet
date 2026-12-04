@@ -163,7 +163,7 @@ class Session:
             end = reason.get("kind") if isinstance(reason, dict) else reason
             self.phase, self.detail = {
                 "completed": ("本轮完成", self.reply or "这一轮任务已完成"),
-                "error": ("出错", "这一轮遇到错误，请到 Harness 查看详情"),
+                "error": ("出错", f"这一轮遇到错误，请到 {'Harness' if self.agent == 'DeepSeek' else self.agent} 查看详情"),
                 "interrupted": ("已中断", "这一轮任务已中断"),
                 "aborted": ("已停止", "这一轮任务已停止"),
             }.get(end, ("已结束", "这一轮任务已结束"))

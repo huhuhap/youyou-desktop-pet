@@ -1,4 +1,4 @@
-"""Read local progress from Claude Code, Codex and WorkBuddy."""
+"""Read local progress from Claude Code, Codex, WorkBuddy and Antigravity."""
 import json
 import os
 import re
@@ -7,6 +7,7 @@ from contextlib import closing
 from copy import copy
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from monitor import LogReader, brief
 
@@ -14,6 +15,12 @@ from monitor import LogReader, brief
 WORKBUDDY_REMINDER = re.compile(r"<system-reminder\b[^>]*>.*?(?:</system-reminder\s*>|\Z)",
                                 re.DOTALL | re.IGNORECASE)
 WORKBUDDY_QUERY = re.compile(r"<user_query\b[^>]*>(.*?)</user_query\s*>", re.DOTALL | re.IGNORECASE)
+ANTIGRAVITY_REQUEST = re.compile(r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST\s*>", re.DOTALL | re.IGNORECASE)
+ANTIGRAVITY_META = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|MEMORY)\b[^>]*>.*?"
+    r"(?:</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|MEMORY)\s*>|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
 CODEX_REQUEST = re.compile(r"(?im)^#{1,4}\s*(?:my request|我的请求)[：:]\s*")
 CODEX_IMAGE = re.compile(r"<image\b[^>]*(?:/>|>.*?(?:</image\s*>|\Z))", re.DOTALL | re.IGNORECASE)
 GREETING = re.compile(r"(?:你好|您好|在[吗么嘛]|在不在|嗨|哈[喽啰]|hi|hello|hey)[\s。！!？?～~.]*", re.I)
@@ -23,6 +30,7 @@ DATA_SOURCES = (
     ("claude", "Claude Code", "Claude Code", "CLAUDE_CONFIG_DIR", ".claude"),
     ("codex", "Codex", "Codex", "CODEX_HOME", ".codex"),
     ("workbuddy", "WorkBuddy", "WorkBuddy", "WORKBUDDY_HOME", ".workbuddy"),
+    ("antigravity", "Antigravity", "Antigravity", "ANTIGRAVITY_HOME", ".gemini/antigravity"),
 )
 
 
@@ -39,7 +47,8 @@ def milliseconds(value):
     if isinstance(value, (int, float)):
         return value if value > 10**11 else int(value * 1000)
     try:
-        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+        normalized = re.sub(r"(\.\d{6})\d+", r"\1", value.strip().replace("Z", "+00:00"))
+        return int(datetime.fromisoformat(normalized).timestamp() * 1000)
     except (AttributeError, ValueError, OSError, OverflowError):
         return 0
 
@@ -82,6 +91,34 @@ def clean_codex_request(text):
     return CODEX_IMAGE.sub("", text).strip()
 
 
+def clean_antigravity_request(text):
+    requests = ANTIGRAVITY_REQUEST.findall(text)
+    if requests:
+        return "\n".join(part.strip() for part in requests if part.strip())
+    return ANTIGRAVITY_META.sub("", text).strip()
+
+
+def antigravity_cwd(workspace_uris):
+    if not workspace_uris:
+        return ""
+    try:
+        uris = json.loads(workspace_uris) if isinstance(workspace_uris, str) else workspace_uris
+    except ValueError:
+        return ""
+    if not isinstance(uris, list):
+        return ""
+    for uri in uris:
+        if not isinstance(uri, str) or not uri:
+            continue
+        if uri.startswith("file://"):
+            path = unquote(urlparse(uri).path)
+            if len(path) >= 3 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
+            return path
+        return uri
+    return ""
+
+
 def visible_parts(content, clean):
     text = "\n".join(part["text"] for part in text_parts(content) if isinstance(part["text"], str))
     cleaned = clean(text)
@@ -97,9 +134,9 @@ def request_message(row, when, content, clean):
 def local_progress(row, now):
     """Prefer the task and concrete status over transcript excerpts."""
     detail = row.describe(now)
-    if row.agent not in ("WorkBuddy", "Codex"):
+    if row.agent not in ("WorkBuddy", "Codex", "Antigravity"):
         return detail
-    if row.agent == "WorkBuddy" and GREETING.fullmatch(row.request):
+    if row.agent in ("WorkBuddy", "Antigravity") and GREETING.fullmatch(row.request):
         return "已回应问候，等待你的任务。" if row.phase == "本轮完成" else "正在回应问候。"
     goal = re.split(r"[。！？!?\n]", row.request, maxsplit=1)[0].strip(" ：:")
     if row.phase == "本轮完成":
@@ -123,21 +160,25 @@ def tool(row, when, name, args, call_id):
     if not row.active:
         emit(row, when, "turn/start")
     name = str(name or "工具")
-    aliases = {"readfile": "read", "writefile": "write", "editfile": "edit",
-               "multiedit": "edit", "shell_command": "bash", "exec_command": "bash",
+    aliases = {"readfile": "read", "read_file": "read", "writefile": "write", "write_file": "write",
+               "editfile": "edit", "edit_file": "edit", "multiedit": "edit",
+               "shell_command": "bash", "exec_command": "bash", "run_command": "bash",
                "apply_patch": "edit", "request_user_input": "ask_user_question",
-               "askuserquestion": "ask_user_question", "update_plan": "todo_write",
-               "todowrite": "todo_write", "websearch": "web_search", "webfetch": "web_fetch"}
+               "askuserquestion": "ask_user_question", "ask_question": "ask_user_question",
+               "update_plan": "todo_write", "update_steps": "todo_write",
+               "todowrite": "todo_write", "websearch": "web_search", "search_web": "web_search",
+               "webfetch": "web_fetch", "grep_search": "grep", "find_by_name": "glob", "list_dir": "glob"}
     name = aliases.get(name.casefold(), name.casefold())
     if name == "todo_write":
         try:
             plan_args = json.loads(args) if isinstance(args, str) else args
         except ValueError:
             plan_args = None
-        todos = (plan_args.get("todos") or plan_args.get("plan")) if isinstance(plan_args, dict) else None
+        todos = (plan_args.get("todos") or plan_args.get("plan") or plan_args.get("steps")) if isinstance(plan_args, dict) else None
         if isinstance(todos, list):
             emit(row, when, "todo/write", todos=[
-                {"content": item.get("content") or item.get("step"), "status": item.get("status")}
+                {"content": item.get("content") or item.get("step") or item.get("title"),
+                 "status": "completed" if item.get("status") == "done" else item.get("status")}
                 for item in todos if isinstance(item, dict)])
             return
     emit(row, when, "tool/call", name=name, arguments=args, callId=call_id)
@@ -240,6 +281,101 @@ def workbuddy(row, event):
         result(row, when, event.get("callId"), event.get("status") in ("failed", "error"))
 
 
+def decode_antigravity_args(raw_args):
+    if not isinstance(raw_args, dict):
+        return {}
+    decoded = {}
+    for key, value in raw_args.items():
+        if isinstance(value, str):
+            try:
+                decoded[key] = json.loads(value)
+            except ValueError:
+                decoded[key] = value
+        else:
+            decoded[key] = value
+    if "Path" in decoded and "file_path" not in decoded:
+        decoded["file_path"] = decoded["Path"]
+    if "toolSummary" in decoded and "description" not in decoded:
+        decoded["description"] = decoded["toolSummary"]
+    if "Role" in decoded and "description" not in decoded:
+        decoded["description"] = f"调用子代理：{decoded['Role']}"
+    return decoded
+
+
+def antigravity(row, event, sid=""):
+    when = milliseconds(event.get("created_at"))
+    identify(row, "Antigravity", sid or event.get("conversation_id"), "", when)
+    if not row.id:
+        return
+    kind = event.get("type")
+    status = event.get("status")
+    if kind == "USER_INPUT":
+        parts = visible_parts(event.get("content"), clean_antigravity_request)
+        if parts:
+            emit(row, when, "turn/start")
+            emit(row, when, "user/message", content=parts)
+    elif kind == "PLANNER_RESPONSE":
+        calls = [tc for tc in (event.get("tool_calls") or []) if isinstance(tc, dict)]
+        text = event.get("content")
+        parts = text_parts(text.strip()) if isinstance(text, str) and text.strip() else []
+        if not row.active and (calls or parts):
+            emit(row, when, "turn/start")
+        # Previous tool calls have finished by the time the planner responds again.
+        row.calls.clear()
+        if parts:
+            public_reply(row, when, parts)
+        step = event.get("step_index", 0)
+        for idx, tc in enumerate(calls):
+            name = str(tc.get("name") or "工具")
+            args = decode_antigravity_args(tc.get("args"))
+            if name.casefold() == "update_focus":
+                focus = brief(args.get("focus"), 80)
+                if focus and row.active:
+                    row.plan = focus
+                    if not row.calls:
+                        row.detail = focus
+                        row.stamp = (when or row.stamp * 1000) / 1000
+                continue
+            tool(row, when, name, args, f"ag-{step}-{idx}")
+        if not calls and parts and status == "DONE" and row.active:
+            emit(row, when, "turn/end", reason="completed")
+    elif kind == "GENERIC":
+        if status == "DONE" and row.calls:
+            content = event.get("content") or ""
+            # Skip lightweight acknowledgement outputs from update_focus / update_steps.
+            if isinstance(content, str) and content.rstrip().endswith("\nOK"):
+                return
+            call_id = next(iter(row.calls))
+            failed = False
+            if isinstance(content, str):
+                code = re.search(r"Command exited with code (\d+)", content)
+                failed = (code is not None and code.group(1) != "0") or content.lstrip().startswith("Error:")
+            result(row, when, call_id, failed)
+    elif kind == "ERROR_MESSAGE":
+        err = str(event.get("error") or "")
+        if not row.active:
+            emit(row, when, "turn/start")
+        if "attempt " in err.casefold():
+            emit(row, when, "llm/retry")
+        else:
+            emit(row, when, "turn/end", reason="error")
+
+
+def antigravity_sessions(home):
+    path = home / "conversation_summaries.db"
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.3)) as db:
+        return {
+            cid: (antigravity_cwd(uris), title or preview or "", status or "",
+                  milliseconds(stamp), int(depth or 0), bool(killed))
+            for cid, title, preview, uris, status, stamp, depth, killed in db.execute(
+                "SELECT conversation_id, title, preview, workspace_uris, status, "
+                "last_modified_time, nesting_depth, killed FROM conversation_summaries"
+            )
+        }
+
+
 def workbuddy_sessions(home):
     path = home / "workbuddy.db"
     if not path.is_file():
@@ -255,10 +391,12 @@ class AgentCatalog:
     def __init__(self, directories=None):
         directories = directories if directories is not None else default_data_directories()
         self.workbuddy = directories["workbuddy"]
+        self.antigravity = directories["antigravity"]
         self.sources = (
             (directories["claude"] / "projects", "*/*.jsonl", claude),
             (directories["codex"] / "sessions", "*/*/*/rollout-*.jsonl", codex),
             (self.workbuddy / "projects", "*/*", workbuddy),
+            (self.antigravity / "brain", "*/.system_generated/logs/transcript.jsonl", antigravity),
         )
         self.readers = {}
 
@@ -271,13 +409,22 @@ class AgentCatalog:
         except (OSError, sqlite3.Error):
             metadata = {}
             failed += 1
+        try:
+            ag_metadata = antigravity_sessions(self.antigravity)
+        except (OSError, sqlite3.Error):
+            ag_metadata = {}
+            failed += 1
         for folder, pattern, adapter in self.sources:
             for path in folder.expanduser().glob(pattern):
                 if path.suffix not in (".jsonl", ".ndjson") or not path.is_file():
                     continue
                 found.add(path)
                 if path not in self.readers:
-                    self.readers[path] = LogReader(adapter)
+                    if adapter is antigravity:
+                        cid = path.parents[2].name
+                        self.readers[path] = LogReader(lambda row, ev, sid=cid: antigravity(row, ev, sid))
+                    else:
+                        self.readers[path] = LogReader(adapter)
                 reader = self.readers[path]
                 try:
                     reader.update(path)
@@ -295,9 +442,33 @@ class AgentCatalog:
             if key not in rows:
                 continue
             row = rows[key] = copy(rows[key])
+            row.calls = dict(row.calls)
+            row.approvals = set(row.approvals)
             row.cwd = row.cwd or cwd
             row.title = brief(clean_workbuddy(title or ""), 75) or row.title
             if status in ("completed", "terminated", "error") and row.active and when >= row.stamp * 1000:
                 emit(row, when, "turn/end", reason={
                     "completed": "completed", "terminated": "aborted", "error": "error"}[status])
+        for cid, (cwd, title, status, when, depth, killed) in ag_metadata.items():
+            key = "Antigravity:" + cid
+            if key not in rows:
+                continue
+            row = rows[key] = copy(rows[key])
+            row.calls = dict(row.calls)
+            row.approvals = set(row.approvals)
+            row.cwd = row.cwd or cwd
+            row.title = brief(title, 75) or row.title
+            row.depth = depth
+            if killed and row.active:
+                emit(row, when, "turn/end", reason="aborted")
+            elif status == "CASCADE_RUN_STATUS_IDLE" and row.active and when >= row.stamp * 1000:
+                emit(row, when, "turn/end", reason="completed")
+            elif status == "CASCADE_RUN_STATUS_ERROR" and row.active:
+                emit(row, when, "turn/end", reason="error")
+            elif status == "CASCADE_RUN_STATUS_CANCELED" and row.active:
+                emit(row, when, "turn/end", reason="aborted")
+            elif status == "CASCADE_RUN_STATUS_WAITING_FOR_USER" and row.active and row.phase != "等待答复":
+                row.phase = "等待确认"
+                row.detail = "需要你在 Antigravity 确认后继续"
+                row.stamp = max(row.stamp, when / 1000)
         return list(rows.values()), failed

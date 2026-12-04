@@ -95,6 +95,19 @@ def summarize(base, model, facts, *, direct=False, disable_thinking=False):
             raise ValueError()
         return result
     except error.HTTPError as exc:
-        raise ValueError(f"API 返回 HTTP {exc.code}") from None
+        detail = ""
+        try:
+            err_body = json.loads(exc.read(4096).decode("utf-8", errors="replace"))
+            msg = err_body.get("error", {}).get("message") if isinstance(err_body, dict) else ""
+            if isinstance(msg, str) and msg.strip():
+                detail = "：" + " ".join(msg.split())[:80]
+        except Exception:
+            pass
+        raise ValueError(f"API 返回 HTTP {exc.code}{detail}") from None
+    except error.URLError as exc:
+        reason = str(exc.reason)
+        if "SSL" in reason.upper() or "EOF" in reason.upper():
+            raise ValueError("API TLS 握手失败，请检查代理是否拦截或误走了海外节点") from None
+        raise ValueError("API 网络连接失败：" + " ".join(reason.split())[:60]) from None
     except (KeyError, IndexError, TypeError, ValueError):
         raise ValueError("API 未返回可显示的摘要") from None

@@ -2,6 +2,7 @@ import io
 import json
 import os
 import runpy
+import sqlite3
 import tempfile
 import threading
 import time
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 import zstandard
 
-from agent_sources import claude, codex, local_progress, workbuddy
+from agent_sources import AgentCatalog, antigravity, claude, codex, local_progress, workbuddy
 from monitor import Catalog, Session
 from progress_copy import local_options
 from summary_api import endpoint, summarize
@@ -212,7 +213,7 @@ class MonitorTest(unittest.TestCase):
             prefs = QSettings(str(root / "test.ini"), QSettings.IniFormat)
             home = root / "deepseek"
             prefs.setValue("home", str(home))
-            for source in ("claude", "codex", "workbuddy"):
+            for source in ("claude", "codex", "workbuddy", "antigravity"):
                 prefs.setValue(f"directories/{source}", str(root / source))
             with patch.dict(module["Pet"].__init__.__globals__, {"QSettings": lambda *_: prefs}):
                 pet = module["Pet"]()
@@ -224,7 +225,7 @@ class MonitorTest(unittest.TestCase):
             dirs = pet.options.findChild(module["DataDirectories"])
             self.assertTrue(dirs.isVisible())
             self.assertEqual(dirs.fields["deepseek"].text(), str(home))
-            self.assertEqual(set(dirs.fields), {"deepseek", "claude", "codex", "workbuddy"})
+            self.assertEqual(set(dirs.fields), {"deepseek", "claude", "codex", "workbuddy", "antigravity"})
 
             custom = root / "new claude directory"
             log = custom / "projects" / "sample" / "demo.jsonl"
@@ -399,6 +400,105 @@ class MonitorTest(unittest.TestCase):
             pet.render()
             self.assertEqual(len(pet.visible_order), 4)
             pet.hide()
+
+    def test_antigravity_transcript_and_summary_db(self):
+        now = time.time()
+        row = Session()
+        antigravity(row, {
+            "step_index": 0, "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-12-04T00:11:00Z",
+            "content": "<USER_REQUEST>\n支持反重力 Agent\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsecret meta\n</ADDITIONAL_METADATA>",
+        }, sid="conv-1")
+        antigravity(row, {
+            "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-12-04T00:11:01Z",
+            "thinking": "private reasoning",
+            "tool_calls": [
+                {"name": "update_steps", "args": {"steps": json.dumps([
+                    {"title": "读取日志", "status": "done"},
+                    {"title": "适配状态", "status": "in_progress"},
+                ])}},
+                {"name": "read_file", "args": {"Path": json.dumps("C:/examples/demo-app/agent_sources.py")}},
+            ],
+        }, sid="conv-1")
+        self.assertEqual((row.id, row.agent, row.request, row.progress, row.phase),
+                         ("Antigravity:conv-1", "Antigravity", "支持反重力 Agent", "1/2 步", "进行中"))
+        self.assertIn("agent_sources.py", row.detail)
+        self.assertNotIn("secret meta", str(row.summary_context(now)))
+        self.assertNotIn("private reasoning", str(row.summary_context(now)))
+
+        antigravity(row, {
+            "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-12-04T00:11:02Z",
+            "tool_calls": [{"name": "ask_question", "args": {"questions": "[]"}}],
+        }, sid="conv-1")
+        self.assertEqual(row.phase, "等待答复")
+
+        antigravity(row, {
+            "step_index": 3, "type": "ERROR_MESSAGE", "status": "DONE",
+            "created_at": "2026-12-04T00:11:03Z",
+            "error": "API error (attempt 1): 503 Unavailable",
+        }, sid="conv-1")
+        self.assertEqual(row.phase, "正在重试")
+
+        antigravity(row, {
+            "step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-12-04T00:11:05Z",
+            "content": "已接入 Antigravity 会话日志。",
+        }, sid="conv-1")
+        self.assertEqual((row.phase, row.detail), ("本轮完成", "已接入 Antigravity 会话日志。"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag_home = root / "antigravity"
+            log = ag_home / "brain" / "conv-live" / ".system_generated" / "logs" / "transcript.jsonl"
+            log.parent.mkdir(parents=True)
+            log.write_text("\n".join([
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                            "created_at": "2026-12-04T00:11:00Z",
+                            "content": "<USER_REQUEST>\n检查状态\n</USER_REQUEST>"}),
+                json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "created_at": "2026-12-04T00:11:02Z",
+                            "tool_calls": [{"name": "run_command", "args": {"toolSummary": json.dumps("运行测试")}}]}),
+            ]) + "\n", encoding="utf-8")
+            db = sqlite3.connect(ag_home / "conversation_summaries.db")
+            db.execute(
+                "CREATE TABLE conversation_summaries (conversation_id text, title text, preview text, "
+                "workspace_uris text, status text, last_modified_time text, nesting_depth integer, killed integer)"
+            )
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",
+                ("conv-live", "Antigravity Task", "", '["file:///c%3A/examples/demo%20app"]',
+                 "CASCADE_RUN_STATUS_IDLE", "2026-12-04 00:11:10.1234567+00:00", 0, 0),
+            )
+            db.commit()
+            db.close()
+            catalog = AgentCatalog({
+                "deepseek": root / "dsh", "claude": root / "claude",
+                "codex": root / "codex", "workbuddy": root / "wb", "antigravity": ag_home,
+            })
+            rows, failed = catalog.scan()
+            self.assertEqual(failed, 0)
+            self.assertEqual(len(rows), 1)
+            scanned = rows[0]
+            self.assertEqual((scanned.id, scanned.project, scanned.title, scanned.phase),
+                             ("Antigravity:conv-live", "demo app", "Antigravity Task", "本轮完成"))
+
+    def test_single_instance_blocks_second_instance(self):
+        module = runpy.run_path(str(Path(__file__).with_name("companion.pyw")))
+        SingleInstance = module["SingleInstance"]
+        name = f"TidePet-Test-{os.getpid()}-{time.time_ns()}"
+        first = SingleInstance(name)
+        second = SingleInstance(name)
+        try:
+            self.assertTrue(first.acquire())
+            self.assertFalse(second.acquire())
+        finally:
+            first.release()
+        try:
+            self.assertTrue(second.acquire())
+        finally:
+            second.release()
 
 
 if __name__ == "__main__":

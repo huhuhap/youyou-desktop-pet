@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import getpass
 import os
 import queue
@@ -291,6 +292,8 @@ class Settings(QDialog):
         self.buttons.button(QDialogButtonBox.Save).setText("保存")
         self.buttons.button(QDialogButtonBox.Save).setStyleSheet(PRIMARY_BUTTON_STYLE)
         self.buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        self.test_button = self.buttons.addButton("测试连接", QDialogButtonBox.ActionRole)
+        self.test_button.clicked.connect(self.test_connection)
         self.buttons.accepted.connect(self.save)
         self.buttons.rejected.connect(self.reject)
         form.addRow(self.buttons)
@@ -323,6 +326,24 @@ class Settings(QDialog):
             return
         self.pet.configure(self.enabled.isChecked(), base, model)
         self.accept()
+
+    def test_connection(self):
+        base, model = self.base.text().strip(), self.model.text().strip()
+        try:
+            endpoint(base)
+            if not model:
+                raise ValueError("请填写摘要模型名称。")
+            if self.secret.isModified():
+                set_key(base, self.secret.text().strip())
+                self.secret.setModified(False)
+            direct = base == self.pet.settings.value("api/directBase", "")
+            disable_thinking = self.pet.settings.value("api/disableThinkingFor") == [base, model]
+            sample = {"状态": "进行中", "本轮用户要求": "测试 API 摘要连接", "当前记录": "正在验证模型摘要返回"}
+            reply = summarize(base, model, sample, direct=direct, disable_thinking=disable_thinking)
+        except Exception as exc:
+            QMessageBox.warning(self, NAME, "连接测试失败：\n" + str(exc))
+            return
+        QMessageBox.information(self, NAME, "连接测试成功，模型返回摘要：\n" + reply)
 
 
 class TaskCard(QFrame):
@@ -844,6 +865,66 @@ class Pet(QWidget):
         event.accept()
 
 
+class SingleInstance:
+    """Guarantee at most one desktop pet process per Windows user session."""
+    ERROR_ALREADY_EXISTS = 183
+
+    def __init__(self, name):
+        self.name = name
+        self.mutex = None
+        self.lock = None
+
+    def acquire(self):
+        if sys.platform == "win32":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_bool
+            handle = kernel32.CreateMutexW(None, False, "Local\\" + self.name)
+            err = ctypes.get_last_error()
+            if not handle:
+                return False
+            if err == self.ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                return False
+            self.mutex = handle
+            return True
+        lock_dir = Path(QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation)) / "潮汐桌宠"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(lock_dir / "companion.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            return False
+        self.lock = lock
+        return True
+
+    def release(self):
+        if self.mutex is not None:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_bool
+            kernel32.CloseHandle(self.mutex)
+            self.mutex = None
+        if self.lock is not None:
+            self.lock.unlock()
+            self.lock = None
+
+
+def wake_existing(address, retries=15):
+    for _ in range(retries):
+        socket = QLocalSocket()
+        socket.connectToServer(address)
+        if socket.waitForConnected(200):
+            socket.write(b"wake\n")
+            socket.flush()
+            socket.waitForBytesWritten(200)
+            socket.disconnectFromServer()
+            return True
+        time.sleep(.1)
+    return False
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(NAME)
@@ -860,35 +941,32 @@ def main():
     app.setStyleSheet(STYLE)
     app.setQuitOnLastWindowClosed(False)
     address = "TidePet-Harness-" + getpass.getuser()
-    # Keep the existing instance lock when upgrading from the old display name.
-    lock_dir = Path(QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation)) / "潮汐桌宠"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock = QLockFile(str(lock_dir / "companion.lock"))
-    lock.setStaleLockTime(0)
-    server = QLocalServer()
-    server.setSocketOptions(QLocalServer.UserAccessOption)
-    if not lock.tryLock(0):
-        for _ in range(10):
-            socket = QLocalSocket()
-            socket.connectToServer(address)
-            if socket.waitForConnected(200):
-                socket.disconnectFromServer()
-                return 0
-            time.sleep(.08)
+    instance = SingleInstance(address)
+    if not instance.acquire():
+        if wake_existing(address):
+            return 0
         QMessageBox.warning(None, NAME, "现有桌宠暂未响应，请稍后重新打开。")
         return 1
+    server = QLocalServer()
+    server.setSocketOptions(QLocalServer.UserAccessOption)
+    QLocalServer.removeServer(address)
     if not server.listen(address):
+        instance.release()
         QMessageBox.warning(None, NAME, "桌宠实例无法启动：" + server.errorString())
         return 1
-    pet = Pet()
-    def wake():
-        while server.hasPendingConnections():
-            peer = server.nextPendingConnection()
-            peer.deleteLater()
-        pet.reveal()
-    server.newConnection.connect(wake)
-    pet.show()
-    return app.exec()
+    try:
+        pet = Pet()
+        def wake():
+            while server.hasPendingConnections():
+                peer = server.nextPendingConnection()
+                peer.deleteLater()
+            pet.reveal()
+        server.newConnection.connect(wake)
+        pet.show()
+        return app.exec()
+    finally:
+        server.close()
+        instance.release()
 
 
 if __name__ == "__main__":

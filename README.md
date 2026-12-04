@@ -1,6 +1,6 @@
 # 柚柚桌宠
 
-柚柚是一个 Windows 桌宠，帮你在切换窗口做别的事时，仍能扫一眼知道 Agent 正在做什么、做到了哪一步。它支持 **DeepSeek Harness、Claude Code、Codex 和 WorkBuddy**，从各客户端写入本机的会话记录中读取进展。
+柚柚是一个 Windows 桌宠，帮你在切换窗口做别的事时，仍能扫一眼知道 Agent 正在做什么、做到了哪一步。它支持 **DeepSeek Harness、Claude Code、Codex、WorkBuddy 和 Antigravity**，从各客户端写入本机的会话记录中读取进展。
 
 ## 看懂进展气泡
 
@@ -47,7 +47,7 @@
 
 ## 管理数据目录
 
-打开「桌宠设置 → 管理数据目录…」，可分别填写或浏览选择四个 Agent 的**数据根目录**。留空时使用对应的环境变量或本机默认路径，也可以点击「恢复默认」。在这个窗口保存后，桌宠会切换到新的读取目录。
+打开「桌宠设置 → 管理数据目录…」，可分别填写或浏览选择五个 Agent 的**数据根目录**。留空时使用对应的环境变量或本机默认路径，也可以点击「恢复默认」。在这个窗口保存后，桌宠会切换到新的读取目录。
 
 | Agent | 默认根目录 | 环境变量 | 根目录下读取的内容 |
 | --- | --- | --- | --- |
@@ -55,6 +55,7 @@
 | Claude Code | `%USERPROFILE%\.claude` | `CLAUDE_CONFIG_DIR` | `projects` 中的会话 JSONL。 |
 | Codex | `%USERPROFILE%\.codex` | `CODEX_HOME` | `sessions` 中的 `rollout-*.jsonl`。 |
 | WorkBuddy | `%USERPROFILE%\.workbuddy` | `WORKBUDDY_HOME` | `projects` 中的会话日志，以及 `workbuddy.db` 中的会话状态。数据库以只读方式打开。 |
+| Antigravity | `%USERPROFILE%\.gemini\antigravity` | `ANTIGRAVITY_HOME` | `brain` 中的会话日志 `transcript.jsonl`，以及 `conversation_summaries.db` 中的会话标题、目录和状态。数据库以只读方式打开。 |
 
 如果列表里找不到某个 Agent 的任务，可以先在该客户端启动一轮任务，再检查它实际写入的会话目录。桌宠从客户端已保存的本机事件识别任务。
 
