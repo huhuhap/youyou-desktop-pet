@@ -1,4 +1,4 @@
-"""Read local progress from Claude Code, Codex, WorkBuddy and Antigravity."""
+"""Incremental readers for built-in and custom Agent directories."""
 import json
 import os
 import re
@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from monitor import LogReader, brief
+from monitor import Catalog, LogReader, brief
 
 
 WORKBUDDY_REMINDER = re.compile(r"<system-reminder\b[^>]*>.*?(?:</system-reminder\s*>|\Z)",
@@ -387,54 +387,101 @@ def workbuddy_sessions(home):
                     "max(coalesce(updated_at,0),coalesce(last_activity_at,0)) FROM sessions WHERE deleted_at IS NULL")}
 
 
-class AgentCatalog:
-    def __init__(self, directories=None):
-        directories = directories if directories is not None else default_data_directories()
-        self.workbuddy = directories["workbuddy"]
-        self.antigravity = directories["antigravity"]
-        self.sources = (
-            (directories["claude"] / "projects", "*/*.jsonl", claude),
-            (directories["codex"] / "sessions", "*/*/*/rollout-*.jsonl", codex),
-            (self.workbuddy / "projects", "*/*", workbuddy),
-            (self.antigravity / "brain", "*/.system_generated/logs/transcript.jsonl", antigravity),
-        )
+FORMATS = {"jsonl": "通用 JSONL", **{key: name for key, _, name, _, _ in DATA_SOURCES}}
+
+
+def validate_custom(sources):
+    names = {name.casefold() for _, agent, label, _, _ in DATA_SOURCES for name in (agent, label)}
+    for name, kind, directory in sources:
+        if not name or ":" in name or name.casefold() in names:
+            raise ValueError("请为每个自定义 Agent 填写不同的名称，名称不能包含英文冒号。")
+        if kind not in FORMATS or not directory:
+            raise ValueError(f"请为 {name} 选择格式并填写数据目录。")
+        data_path(directory)
+        names.add(name.casefold())
+
+
+def generic(row, event):
+    """One JSONL file per session. A run after a terminal event starts a new turn."""
+    state = str(event.get("status") or event.get("type")).lower()
+    ends = {"completed": "completed", "done": "completed", "failed": "error",
+            "error": "error", "aborted": "aborted", "stopped": "aborted"}
+    if state not in ends and state not in ("start", "running", "run", "progress", "waiting"):
+        return
+    when = milliseconds(event.get("timestamp"))
+    identify(row, "JSONL", "file", brief(event.get("cwd"), 512), when)
+    row.title = brief(event.get("title"), 75) or row.title
+    if state == "start" or (not row.active and (not row.turn or state not in ends)):
+        emit(row, when, "turn/start")
+    if event.get("request"):
+        emit(row, when, "user/message", content=text_parts(event["request"]))
+    row.phase = "等待答复" if state == "waiting" else "进行中"
+    if state == "waiting":
+        row.detail = "正在等待你的答复"
+    message = brief(event.get("message") or event.get("text"), 380)
+    if state in ends:
+        row.public_update = message
+        row.reply = brief(message)
+        emit(row, when, "turn/end", reason=ends[state])
+    elif message:
+        public_reply(row, when, text_parts(message))
+    row.stamp = when / 1000
+
+
+class Source:
+    def __init__(self, kind, root):
+        self.kind, self.root = kind, root
+        if kind == "deepseek":
+            self.catalog = Catalog()
+            return
+        self.folder, self.pattern, self.adapter = {
+            "claude": (root / "projects", "*/*.jsonl", claude),
+            "codex": (root / "sessions", "*/*/*/rollout-*.jsonl", codex),
+            "workbuddy": (root / "projects", "*/*", workbuddy),
+            "antigravity": (root / "brain", "*/.system_generated/logs/transcript.jsonl", antigravity),
+            "jsonl": (root, "**/*", generic),
+        }[kind]
         self.readers = {}
 
     def scan(self):
+        if self.kind == "deepseek":
+            found, error = self.catalog.scan(self.root)
+            return found, int(bool(error) and (self.root / 'sessions').is_dir())
         found = set()
         rows = {}
         failed = 0
+        metadata, ag_metadata = {}, {}
         try:
-            metadata = workbuddy_sessions(self.workbuddy)
+            if self.kind == "workbuddy":
+                metadata = workbuddy_sessions(self.root)
+            elif self.kind == "antigravity":
+                ag_metadata = antigravity_sessions(self.root)
         except (OSError, sqlite3.Error):
-            metadata = {}
             failed += 1
-        try:
-            ag_metadata = antigravity_sessions(self.antigravity)
-        except (OSError, sqlite3.Error):
-            ag_metadata = {}
-            failed += 1
-        for folder, pattern, adapter in self.sources:
-            for path in folder.expanduser().glob(pattern):
-                if path.suffix not in (".jsonl", ".ndjson") or not path.is_file():
-                    continue
-                found.add(path)
-                if path not in self.readers:
-                    if adapter is antigravity:
-                        cid = path.parents[2].name
-                        self.readers[path] = LogReader(lambda row, ev, sid=cid: antigravity(row, ev, sid))
-                    else:
-                        self.readers[path] = LogReader(adapter)
-                reader = self.readers[path]
-                try:
-                    reader.update(path)
-                except (OSError, ValueError):
-                    self.readers.pop(path, None)
-                    failed += 1
-                    continue
-                row = reader.session
-                if row.id and (row.id not in rows or row.stamp > rows[row.id].stamp):
-                    rows[row.id] = row
+        for path in self.folder.glob(self.pattern):
+            if path.suffix.lower() not in (".jsonl", ".ndjson") or not path.is_file():
+                continue
+            found.add(path)
+            if path not in self.readers:
+                adapter = self.adapter
+                if adapter is antigravity:
+                    adapter = lambda row, ev, sid=path.parents[2].name: antigravity(row, ev, sid)
+                self.readers[path] = LogReader(adapter)
+            reader = self.readers[path]
+            try:
+                reader.update(path)
+            except (OSError, ValueError, AttributeError, TypeError, OverflowError):
+                self.readers.pop(path, None)
+                failed += 1
+                continue
+            row = reader.session
+            if self.kind == "jsonl" and row.id:
+                row = copy(row)
+                row.id = "JSONL:" + str(path.relative_to(self.root))
+                row.cwd = row.cwd or str(path.parent)
+                row.stamp = row.stamp or reader.revision[2] / 1e9
+            if row.id and (row.id not in rows or row.stamp > rows[row.id].stamp):
+                rows[row.id] = row
         for path in self.readers.keys() - found:
             del self.readers[path]
         for sid, (cwd, title, status, when) in metadata.items():
@@ -472,3 +519,27 @@ class AgentCatalog:
                 row.detail = "需要你在 Antigravity 确认后继续"
                 row.stamp = max(row.stamp, when / 1000)
         return list(rows.values()), failed
+
+
+class AgentCatalog:
+    def __init__(self, directories=None, custom=()):
+        roots = default_data_directories() if directories is None else directories
+        self.sources = [(None, Source(key, roots[key])) for key, *_ in DATA_SOURCES]
+        self.sources.extend((name, Source(kind, data_path(directory))) for name, kind, directory in custom)
+
+    def scan(self):
+        rows, failed = [], 0
+        for name, source in self.sources:
+            try:
+                found, errors = source.scan()
+                failed += errors
+            except (ValueError, OSError, TypeError, AttributeError):
+                failed += 1
+                continue
+            for row in found:
+                row = copy(row)
+                if name:
+                    sid = row.id if source.kind == "deepseek" else row.id.partition(":")[2]
+                    row.id, row.agent = f"{name}:{sid}", name
+                rows.append(row)
+        return rows, failed

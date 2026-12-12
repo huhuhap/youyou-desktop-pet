@@ -10,3 +10,7 @@ __pycache__/
 *.sqlite*
 *.db
 *.lnk
+build/
+dist/
+*.spec
+*.ini

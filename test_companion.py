@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import zstandard
 
-from agent_sources import AgentCatalog, antigravity, claude, codex, local_progress, workbuddy
+from agent_sources import AgentCatalog, antigravity, claude, codex, local_progress, validate_custom, workbuddy
 from monitor import Catalog, Session
 from progress_copy import local_options
 from summary_api import endpoint, summarize
@@ -219,11 +219,9 @@ class MonitorTest(unittest.TestCase):
                 pet = module["Pet"]()
             pet.timer.stop()
             pet.preferences()
-            manage = next(button for button in pet.options.findChildren(QPushButton)
-                          if button.text() == "管理数据目录…")
-            manage.click()
-            dirs = pet.options.findChild(module["DataDirectories"])
-            self.assertTrue(dirs.isVisible())
+            dirs = pet.options
+            dirs.nav.setCurrentRow(1)
+            self.assertTrue(dirs.scroll.isVisible())
             self.assertEqual(dirs.fields["deepseek"].text(), str(home))
             self.assertEqual(set(dirs.fields), {"deepseek", "claude", "codex", "workbuddy", "antigravity"})
 
@@ -243,13 +241,13 @@ class MonitorTest(unittest.TestCase):
             self.assertEqual([(row.id, row.request) for row in rows], [("Claude Code:demo", "检查报告")])
             app.processEvents()
 
-            manage.click()
-            dirs = pet.options.findChild(module["DataDirectories"])
+            pet.preferences()
+            dirs = pet.options
+            dirs.nav.setCurrentRow(1)
             dirs.restore_defaults()
             self.assertFalse(dirs.fields["claude"].text())
             dirs.reject()
             self.assertEqual(prefs.value("directories/claude"), str(custom))
-            pet.options.reject()
             pet.hide()
             pet.tray.hide()
 
@@ -262,6 +260,8 @@ class MonitorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             prefs = QSettings(str(Path(tmp) / "test.ini"), QSettings.IniFormat)
             prefs.setValue("home", tmp)
+            for key in ("claude", "codex", "workbuddy", "antigravity"):
+                prefs.setValue("directories/" + key, tmp)
             with patch.dict(module["Pet"].__init__.__globals__, {"QSettings": lambda *_: prefs}):
                 pet = module["Pet"]()
             pet.timer.stop()
@@ -329,6 +329,8 @@ class MonitorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             prefs = QSettings(str(Path(tmp) / "pet.ini"), QSettings.IniFormat)
             prefs.setValue("home", tmp)
+            for key in ("claude", "codex", "workbuddy", "antigravity"):
+                prefs.setValue("directories/" + key, tmp)
             with patch.dict(module["Pet"].__init__.__globals__, {"QSettings": lambda *_: prefs}):
                 pet = module["Pet"]()
             pet.move(50, 50)
@@ -376,6 +378,8 @@ class MonitorTest(unittest.TestCase):
             close_card()
             app.sendEvent(sprite, QContextMenuEvent(QContextMenuEvent.Mouse, center, sprite.mapToGlobal(center)))
             self.assertTrue(pet.menu.isVisible())
+            self.assertNotIn("显示桌宠", [a.text() for a in pet.menu.actions()])
+            self.assertIn("显示桌宠", [a.text() for a in pet.tray.contextMenu().actions()])
             action = next(a for a in pet.menu.actions() if a.text() == "退出桌宠")
             with patch.object(QApplication, "quit") as quit_app:
                 action.trigger()
@@ -483,6 +487,113 @@ class MonitorTest(unittest.TestCase):
             scanned = rows[0]
             self.assertEqual((scanned.id, scanned.project, scanned.title, scanned.phase),
                              ("Antigravity:conv-live", "demo app", "Antigravity Task", "本轮完成"))
+
+    def test_custom_sources_separate_sessions_and_recover_from_invalid_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roots = {key: root / key for key in ("deepseek", "claude", "codex", "workbuddy", "antigravity")}
+            custom = [("报表", "jsonl", str(root / "daily")), ("助手", "claude", str(roots["claude"]))]
+            validate_custom(custom)
+            with self.assertRaises(ValueError):
+                validate_custom(custom + [("codex", "jsonl", tmp)])
+            with self.assertRaises(ValueError):
+                validate_custom(custom + custom)
+            native = roots["claude"] / "projects" / "sample" / "one.jsonl"
+            native.parent.mkdir(parents=True)
+            native.write_text(json.dumps({"type": "user", "sessionId": "example", "timestamp": time.time(),
+                                          "message": {"content": "整理"}}) + "\n", encoding="utf8")
+            log = root / "daily" / "demo.ndjson"
+            log.parent.mkdir()
+            log.write_text('{"status":"running","message":"核对金额"}\n', encoding="utf8")
+            bad = log.with_name("bad.jsonl")
+            bad.write_text("bad\n", encoding="utf8")
+            sources = AgentCatalog(roots, custom)
+            rows, errors = sources.scan()
+            self.assertEqual(errors, 1)
+            self.assertEqual({row.id for row in rows}, {"助手:example", "Claude Code:example", "报表:demo.ndjson"})
+            self.assertEqual(next(row.detail for row in rows if row.agent == "报表"), "核对金额")
+            bad.unlink()
+            for status, phase, turn in [("waiting", "等待答复", 1), ("done", "本轮完成", 1),
+                                        ("running", "进行中", 2), ("failed", "出错", 2)]:
+                with log.open("a", encoding="utf8") as f:
+                    f.write(json.dumps({"status": status, "message": "进展"}) + "\n")
+                rows, errors = sources.scan()
+                self.assertEqual(errors, 0)
+                row = next(item for item in rows if item.agent == "报表")
+                self.assertEqual((row.phase, row.turn), (phase, turn))
+                self.assertGreater(row.stamp, 0)
+
+    def test_scale_preview_persistence_and_completion(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        module = runpy.run_path(str(Path(__file__).with_name("companion.pyw")))
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = QSettings(str(Path(tmp) / "trial.ini"), QSettings.IniFormat)
+            for key, *_ in module["DATA_SOURCES"]:
+                prefs.setValue(module["DIRECTORY_KEYS"][key], tmp)
+            def launch():
+                with patch.dict(module["Pet"].__init__.__globals__, {"QSettings": lambda *_: prefs}):
+                    pet = module["Pet"]()
+                pet.timer.stop()
+                pet.show()
+                while pet.scanning:
+                    pet.tick()
+                    time.sleep(.01)
+                return pet
+            pet = launch()
+            pet.preferences()
+            opts = pet.options
+            opts.scales[0].button(0).click()
+            opts.scales[1].button(150).click()
+            self.assertTrue(pet.mascot.isHidden())
+            self.assertEqual(pet.cards[""].width(), 339)
+            opts.reject()
+            self.assertEqual(pet.sizes, (100, 100))
+            pet.preferences()
+            opts = pet.options
+            opts.scales[0].button(0).click()
+            opts.scales[1].button(85).click()
+            opts.add_source("日报", "jsonl", tmp)
+            opts.save()
+            pet.hide()
+            pet.tray.hide()
+            pet = launch()
+            self.assertEqual(pet.sizes, (0, 85))
+            self.assertEqual(pet.custom, [("日报", "jsonl", tmp)])
+            self.assertTrue(pet.mascot.isHidden())
+            pet.dismiss("")
+            pet.reveal()
+            self.assertTrue(pet.stack.isVisible())
+            pet.last_scan = None
+            def scan(phase, turn):
+                row = Session(id="t", phase=phase, turn=turn, stamp=time.time(), detail="正在校验导出数据")
+                pet.mail.put(("scan", (pet.agent_catalog, [row], "")))
+                pet.tick()
+                app.processEvents()
+                return pet.cards["t"]
+            scan("本轮完成", 1)
+            self.assertFalse(pet.bursts)
+            self.assertFalse(scan("进行中", 2).done)
+            self.assertTrue(scan("本轮完成", 2).done)
+            self.assertEqual(set(pet.bursts), {"t"})
+            pet.bursts["t"] -= 2
+            pet.advance_sparks()
+            scan("本轮完成", 2)
+            self.assertFalse(pet.spark_timer.isActive())
+            scan("进行中", 3)
+            scan("出错", 3)
+            self.assertFalse(pet.bursts)
+            scan("本轮完成", 4)
+            self.assertIn("t", pet.bursts)
+            pet.rows = [Session(id=str(i), phase="进行中", stamp=time.time(), detail="测试") for i in range(20)]
+            pet.apply_sizes(60, 150)
+            app.processEvents()
+            self.assertTrue(pet.stack.verticalScrollBar().isVisible())
+            self.assertTrue(pet.screen().availableGeometry().contains(pet.geometry()))
+            pet.hide()
+            pet.tray.hide()
 
     def test_single_instance_blocks_second_instance(self):
         module = runpy.run_path(str(Path(__file__).with_name("companion.pyw")))

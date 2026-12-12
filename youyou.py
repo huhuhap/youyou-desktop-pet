@@ -136,6 +136,7 @@ class Youyou(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.scale(self.width() / 112, self.height() / 144)
         painter.translate(56, 140 - 1.6 * self.level)
         painter.rotate(-2.2 * self.level)
         target = QRectF(-48, -132, 96, 132)

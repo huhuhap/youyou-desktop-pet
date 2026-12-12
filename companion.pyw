@@ -1,6 +1,8 @@
-import copy
 import ctypes
 import getpass
+import json
+import math
+import re
 import os
 import queue
 import sys
@@ -8,17 +10,18 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QPoint, QSettings, QSize, QStandardPaths, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QShortcut, QKeySequence,
+from PySide6.QtCore import QLockFile, QPoint, QPointF, QSettings, QSize, QStandardPaths, Qt, QTimer
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen, QPolygonF, QShortcut, QKeySequence,
                            QTextLayout, QTextOption)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QStackedWidget, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate,
     QSystemTrayIcon, QVBoxLayout, QWidget)
 
-from agent_sources import AgentCatalog, DATA_SOURCES, data_path, default_data_directories, local_progress
-from monitor import Catalog, brief
+from agent_sources import (AgentCatalog, DATA_SOURCES, FORMATS, data_path,
+                           default_data_directories, local_progress, validate_custom)
+from monitor import brief
 from progress_copy import ai_options, local_options
 from summary_api import endpoint, get_key, set_key, summarize
 from youyou import Youyou
@@ -30,13 +33,17 @@ DIRECTORY_KEYS = {key: "home" if key == "deepseek" else f"directories/{key}"
                   for key, _, _, _, _ in DATA_SOURCES}
 PET_ORIGIN = QPoint(0, 2)
 BUBBLE_WIDTH = 226
-STACK_X = 111
-OPEN_SIZE = QSize(STACK_X + BUBBLE_WIDTH + 2, 148)
+HALO = 34
 STYLE = """
 QDialog, QMenu { background: #fff3e2; color: #4a3029; }
 QLabel, QCheckBox { color: #4a3029; }
 QLabel#hint { color: #785c4c; }
-QLineEdit, QListWidget { background: #fffbf5; color: #4a3029; border: 1px solid #d6b99c;
+QLabel#heading { font-size: 19px; font-weight: bold; color: #703e29; }
+QLabel#section { font-size: 14px; font-weight: bold; }
+QListWidget#sidebar { background: #f8e5ce; border: none; padding: 6px; }
+QListWidget#sidebar::item { padding-left: 10px; border-radius: 7px; }
+QListWidget#sidebar::item:selected, QPushButton:checked { background: #915335; color: #fffaf1; }
+QComboBox, QLineEdit, QListWidget { background: #fffbf5; color: #4a3029; border: 1px solid #d6b99c;
   border-radius: 8px; padding: 6px 9px; selection-background-color: #955337; selection-color: white; }
 QLineEdit:focus, QListWidget:focus { border-color: #a65f39; }
 QListWidget { padding: 4px; }
@@ -53,9 +60,15 @@ QScrollBar::handle:vertical { background: #cfb093; min-height: 24px; border-radi
 QScrollBar::handle:vertical:hover { background: #af8768; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QFrame#bubble { background: #fff0d9; border: 1px solid #be9475; border-radius: 14px; }
 QScrollArea#taskStack, QWidget#taskViewport, QWidget#taskCards { background: transparent; border: 0; }
 QScrollBar#taskScroll { background: transparent; }
+"""
+CARD_STYLE = """
+QFrame#bubble { background: #fff0d9; border: 1px solid #c78e5d; border-radius: 14px; }
+QFrame#bubble[done="true"] { background: #eff6df; border-color: #749361; }
+QFrame#bubble[done="true"] QPushButton#project, QFrame#bubble[done="true"] QLabel#summarySource {
+  background: #d9e9c3; color: #355936; }
+QFrame#bubble[done="true"] QLabel#activity { color: #2f432c; }
 QLabel#status { font-size: 11px; font-weight: bold; }
 QLabel#summarySource { font-size: 10px; color: #775944; background: #f4dfc6;
   border-radius: 4px; padding: 1px 4px; }
@@ -201,60 +214,8 @@ class Picker(QDialog):
             self.accept()
 
 
-class DataDirectories(QDialog):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.pet = parent.pet
-        self.setWindowTitle("Agent 数据目录")
-        self.setMinimumWidth(550)
-        self.setAttribute(Qt.WA_DeleteOnClose)
-        form = QFormLayout(self)
-        form.setContentsMargins(18, 16, 18, 14)
-        form.setVerticalSpacing(10)
-        form.setHorizontalSpacing(12)
-        hint = label("选择各客户端的数据根目录。留空时使用显示的默认路径。", "hint")
-        form.addRow(hint)
-        self.fields = {}
-        for key, _, name, _, _ in DATA_SOURCES:
-            field = QLineEdit(self.pet.directory_overrides[key], placeholderText=str(self.pet.directory_defaults[key]))
-            self.fields[key] = field
-            row = QHBoxLayout()
-            row.addWidget(field)
-            row.addWidget(button("浏览", f"选择 {name} 数据目录", lambda checked=False, source=key: self.browse(source)))
-            form.addRow(name, row)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
-        buttons.button(QDialogButtonBox.Save).setText("保存")
-        buttons.button(QDialogButtonBox.Save).setStyleSheet(PRIMARY_BUTTON_STYLE)
-        buttons.button(QDialogButtonBox.Cancel).setText("取消")
-        buttons.button(QDialogButtonBox.RestoreDefaults).setText("恢复默认")
-        buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self.restore_defaults)
-        buttons.accepted.connect(self.save)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
-
-    def browse(self, key):
-        field = self.fields[key]
-        start = self.pet.directory_defaults[key]
-        if field.text().strip():
-            try:
-                start = data_path(field.text().strip())
-            except (OSError, ValueError, RuntimeError):
-                pass
-        picked = QFileDialog.getExistingDirectory(self, "选择 Agent 数据目录", str(start))
-        if picked:
-            field.setText(str(Path(picked)))
-
-    def restore_defaults(self):
-        for field in self.fields.values():
-            field.clear()
-
-    def save(self):
-        try:
-            self.pet.configure_directories({key: field.text().strip() for key, field in self.fields.items()})
-        except (ValueError, OSError, RuntimeError) as exc:
-            QMessageBox.warning(self, NAME, "无法保存数据目录。\n" + str(exc))
-            return
-        self.accept()
+PET_SIZES = (0, 60, 80, 100, 125, 150)
+BUBBLE_SIZES = (85, 100, 115, 130, 150)
 
 
 class Settings(QDialog):
@@ -262,13 +223,155 @@ class Settings(QDialog):
         super().__init__(pet)
         self.pet = pet
         self.setWindowTitle("桌宠设置")
-        self.setMinimumWidth(455)
-        form = QFormLayout(self)
-        form.setContentsMargins(18, 16, 18, 10)
-        form.setVerticalSpacing(10)
-        form.setHorizontalSpacing(14)
-        directories = button("管理数据目录…", "打开各 Agent 的数据目录设置", self.manage_directories)
-        form.addRow("数据目录", directories)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.resize(740, 464)
+        self.original_sizes = pet.sizes
+        self.original_position = pet.expanded_position()
+        self.rejected.connect(self.cancel_preview)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 10)
+        main = QHBoxLayout()
+        main.setSpacing(18)
+        layout.addLayout(main, 1)
+        self.nav = QListWidget(objectName="sidebar")
+        self.nav.setFixedWidth(126)
+        for name in ("外观大小", "数据目录", "API 摘要"):
+            item = QListWidgetItem(name, self.nav)
+            item.setSizeHint(QSize(108, 44))
+        self.nav.setSpacing(2)
+        main.addWidget(self.nav)
+        self.pages = QStackedWidget()
+        main.addWidget(self.pages, 1)
+        self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
+        for title, build in (("外观大小", self.appearance), ("Agent 数据目录", self.directories),
+                             ("API 摘要", self.api)):
+            page = QWidget()
+            box = QVBoxLayout(page)
+            box.setContentsMargins(0, 8, 0, 4)
+            box.setSpacing(12)
+            box.addWidget(label(title, "heading"))
+            build(box)
+            self.pages.addWidget(page)
+        self.nav.setCurrentRow(0)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Save).setText("保存")
+        self.buttons.button(QDialogButtonBox.Save).setStyleSheet(PRIMARY_BUTTON_STYLE)
+        self.buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        self.buttons.accepted.connect(self.save)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+    def appearance(self, box):
+        self.scales = []
+        for title, values, current in zip(("桌宠大小", "气泡大小"), (PET_SIZES, BUBBLE_SIZES), self.pet.sizes):
+            box.addWidget(label(title, "section"))
+            row = QHBoxLayout()
+            group = QButtonGroup(self)
+            self.scales.append(group)
+            for value in values:
+                item = QPushButton(f"{value}%" if value else "无")
+                item.setCheckable(True)
+                item.setChecked(value == current)
+                item.setCursor(Qt.PointingHandCursor)
+                group.addButton(item, value)
+                row.addWidget(item, 1)
+            group.idClicked.connect(self.preview)
+            box.addLayout(row)
+        box.addWidget(label("选择档位可在桌面预览。取消会恢复原来的大小。", "hint"))
+        box.addWidget(label("选「无」时只显示气泡。收起后，单击托盘图标可重新展开。", "hint"))
+        box.addStretch()
+
+    def cancel_preview(self):
+        if self.pet.sizes != self.original_sizes:
+            self.pet.apply_sizes(*self.original_sizes)
+            self.pet.move(self.pet.pos() + self.original_position - self.pet.expanded_position())
+
+    def preview(self):
+        self.pet.apply_sizes(*(group.checkedId() for group in self.scales))
+
+    def directories(self, box):
+        box.addWidget(label("内置 Agent 留空使用默认值。自定义 Agent 请选日志格式和对应目录。", "hint"))
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        panel = QWidget()
+        self.sources = QVBoxLayout(panel)
+        self.sources.setContentsMargins(0, 0, 12, 0)
+        self.sources.setAlignment(Qt.AlignTop)
+        self.scroll.setWidget(panel)
+        box.addWidget(self.scroll, 1)
+        self.fields, self.custom = {}, {}
+        for key, _, name, _, _ in DATA_SOURCES:
+            row = QHBoxLayout()
+            title = label(name)
+            title.setFixedWidth(139)
+            row.addWidget(title)
+            self.fields[key] = self.directory_field(row, self.pet.directory_overrides[key],
+                                                     str(self.pet.directory_defaults[key]))
+            self.sources.addLayout(row)
+        for entry in self.pet.custom:
+            self.add_source(*entry)
+        tools = QHBoxLayout()
+        tools.addWidget(button("＋ 添加 Agent", "添加自定义 Agent", lambda: self.add_source()))
+        tools.addStretch()
+        tools.addWidget(button("重置内置目录", "内置 Agent 使用默认目录", self.restore_defaults))
+        box.addLayout(tools)
+
+    def directory_field(self, row, value, placeholder):
+        field = QLineEdit(value, placeholderText=placeholder)
+        field.setMinimumWidth(100)
+        field.setCursorPosition(0)
+        row.addWidget(field, 1)
+        def browse():
+            start = field.text().strip() or placeholder
+            picked = QFileDialog.getExistingDirectory(self, "选择 Agent 数据目录",
+                                                      os.path.expandvars(os.path.expanduser(start)))
+            if picked:
+                field.setText(str(Path(picked)))
+        row.addWidget(button("浏览", "选择数据目录", browse))
+        return field
+
+    def add_source(self, name="", kind="jsonl", directory=""):
+        panel = QWidget()
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(0, 6, 0, 6)
+        row = QHBoxLayout()
+        title = QLineEdit(name, placeholderText="Agent 名称")
+        row.addWidget(title, 1)
+        formats = QComboBox()
+        for key, text in FORMATS.items():
+            formats.addItem(text, key)
+        formats.setCurrentIndex(formats.findData(kind))
+        row.addWidget(formats)
+        def remove():
+            del self.custom[panel]
+            panel.deleteLater()
+        row.addWidget(button("移除", "移除此配置，保留磁盘上的文件", remove))
+        box.addLayout(row)
+        path_row = QHBoxLayout()
+        field = self.directory_field(path_row, directory, "")
+        field.setPlaceholderText("数据根目录")
+        box.addLayout(path_row)
+        hint = label('通用格式每个会话一个文件，每行一条记录，如 {"status":"running","message":"整理报表"}', "hint")
+        hint.setWordWrap(True)
+        hint.setVisible(kind == "jsonl")
+        formats.currentIndexChanged.connect(lambda: hint.setVisible(formats.currentData() == "jsonl"))
+        box.addWidget(hint)
+        self.sources.addWidget(panel)
+        self.custom[panel] = (title, formats, field)
+        if not name:
+            title.setFocus()
+            QTimer.singleShot(50, panel, lambda: self.scroll.ensureWidgetVisible(panel))
+
+    def restore_defaults(self):
+        for field in self.fields.values():
+            field.clear()
+
+    def api(self, box):
+        pet = self.pet
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+        box.addLayout(form)
         self.enabled = QCheckBox("使用 API 生成简短进展")
         self.enabled.setChecked(pet.api_enabled)
         form.addRow(self.enabled)
@@ -288,22 +391,8 @@ class Settings(QDialog):
         form.addRow("API Key", self.secret)
         note = label("密钥按地址保存在 Windows 凭据管理器中。", "hint")
         form.addRow(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Save).setText("保存")
-        self.buttons.button(QDialogButtonBox.Save).setStyleSheet(PRIMARY_BUTTON_STYLE)
-        self.buttons.button(QDialogButtonBox.Cancel).setText("取消")
-        self.test_button = self.buttons.addButton("测试连接", QDialogButtonBox.ActionRole)
-        self.test_button.clicked.connect(self.test_connection)
-        self.buttons.accepted.connect(self.save)
-        self.buttons.rejected.connect(self.reject)
-        form.addRow(self.buttons)
-        # Size the wrapped text at the displayed width to avoid leftover space below the footer.
-        self.ensurePolished()
-        width = max(self.minimumWidth(), form.sizeHint().width())
-        self.resize(width, form.heightForWidth(width))
-
-    def manage_directories(self):
-        DataDirectories(self).open()
+        form.addRow(button("测试连接", "使用示例任务测试连接", self.test_connection))
+        box.addStretch()
 
     def load_key(self):
         try:
@@ -313,6 +402,16 @@ class Settings(QDialog):
         self.secret.setModified(False)
 
     def save(self):
+        overrides = {key: field.text().strip() for key, field in self.fields.items()}
+        custom = [(title.text().strip(), fmt.currentData(), field.text().strip())
+                  for title, fmt, field in self.custom.values()]
+        try:
+            validate_custom(custom)
+            self.pet.resolve_directories(overrides)
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.nav.setCurrentRow(1)
+            QMessageBox.warning(self, NAME, str(exc))
+            return
         base, model = self.base.text().strip(), self.model.text().strip()
         try:
             if self.enabled.isChecked() or self.secret.isModified():
@@ -321,10 +420,17 @@ class Settings(QDialog):
                 raise ValueError("请填写摘要模型名称。")
             if self.secret.isModified():
                 set_key(base, self.secret.text().strip())
+            if (overrides, custom) != (self.pet.directory_overrides, self.pet.custom):
+                self.pet.configure_directories(overrides, custom)
+            self.pet.configure(self.enabled.isChecked(), base, model, self.secret.isModified())
+            for key, value in zip(("pet", "bubble"), self.pet.sizes):
+                self.pet.settings.setValue("size/" + key, value)
+            self.pet.settings.sync()
+            if self.pet.settings.status() != QSettings.NoError:
+                raise OSError("Windows 设置写入失败。")
         except Exception as exc:
             QMessageBox.warning(self, NAME, str(exc))
             return
-        self.pet.configure(self.enabled.isChecked(), base, model)
         self.accept()
 
     def test_connection(self):
@@ -354,12 +460,9 @@ class TaskCard(QFrame):
         self.api_scope = self.api_token = self.summary_token = None
         self.summary = self.api_error = ""
         self.next_request = self.summary_at = 0
-        self.setFixedWidth(BUBBLE_WIDTH)
+        self.done = None
         box = QVBoxLayout(self)
-        box.setContentsMargins(11, 6, 9, 7)
-        box.setSpacing(3)
         self.header = QHBoxLayout()
-        self.header.setSpacing(4)
         self.status = label("", "status")
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.header.addWidget(self.status, 1)
@@ -368,9 +471,7 @@ class TaskCard(QFrame):
         self.summary_source.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.header.addWidget(self.summary_source)
         more = button("···", "更多操作", lambda: pet.menu.popup(more.mapToGlobal(QPoint(0, more.height()))), "icon")
-        more.setFixedSize(22, 17)
         close = button("×", "收起进展气泡", lambda: pet.dismiss(key), "icon")
-        close.setFixedSize(18, 17)
         self.header_buttons = (more, close)
         self.header.addWidget(more)
         self.header.addWidget(close)
@@ -379,13 +480,25 @@ class TaskCard(QFrame):
         self.last_body_layout = None
         box.addWidget(self.activity, 1)
         footer = QHBoxLayout()
-        footer.setSpacing(3)
         self.project = button("选择项目 ▾", "选择监控的项目或会话", pet.pick, "project")
         footer.addWidget(self.project)
         footer.addStretch()
         self.age_label = label("", "age")
         footer.addWidget(self.age_label)
         box.addLayout(footer)
+
+    def scale(self):
+        ratio = self.pet.sizes[1] / 100
+        def px(value):
+            return round(value * ratio)
+        self.setFixedWidth(px(BUBBLE_WIDTH))
+        self.layout().setContentsMargins(px(11), px(6), px(9), px(7))
+        self.layout().setSpacing(px(3))
+        self.header.setSpacing(px(4))
+        for item, width in zip(self.header_buttons, (22, 18)):
+            item.setFixedSize(px(width), px(17))
+        self.setStyleSheet(re.sub(r"([0-9]+)px", lambda m: f"{px(int(m[1]))}px", CARD_STYLE))
+        self.last_body_layout = None
 
     def wrap_activity(self, body, width):
         flow = QTextLayout(body, self.activity.font(), self.activity)
@@ -409,7 +522,7 @@ class TaskCard(QFrame):
     def fit_activity(self, ai, local):
         self.activity.ensurePolished()
         margins = self.layout().contentsMargins()
-        width = BUBBLE_WIDTH - margins.left() - margins.right() - 2
+        width = self.width() - margins.left() - margins.right() - 2
         key = (ai, local, width, self.activity.font().toString(), self.activity.logicalDpiY())
         if self.last_body_layout == key:
             return self.showing_ai
@@ -439,7 +552,8 @@ class TaskCard(QFrame):
         self.summary_source.setAccessibleName(source)
         self.summary_source.setVisible(bool(badge))
         suffix = f" · {phase}" if agent else phase
-        status = "● " + agent + suffix
+        marker = "✓ " if self.done else "● "
+        status = marker + agent + suffix
         self.status.setAccessibleName(status)
         if agent:
             self.status.ensurePolished()
@@ -451,11 +565,11 @@ class TaskCard(QFrame):
             width -= self.header.spacing() * (len(self.header_buttons) + bool(badge))
             if badge:
                 width -= self.summary_source.sizeHint().width()
-            agent_width = max(0, width - metrics.horizontalAdvance("● " + suffix))
+            agent_width = max(0, width - metrics.horizontalAdvance(marker + suffix))
             shown_agent = metrics.elidedText(agent, Qt.ElideRight, agent_width)
-            status = ("● " + shown_agent + suffix) if shown_agent else ("● " + phase)
-        if self.status.text() != status:
-            self.status.setText(status)
+            status = marker + (shown_agent + suffix if shown_agent else phase)
+        self.status.setText(status)
+        if self.status.styleSheet() != "color:" + color:
             self.status.setStyleSheet("color:" + color)
 
     def render(self, row, now):
@@ -501,14 +615,20 @@ class TaskCard(QFrame):
             body = pet.problem or ("所选会话已移出目录，点下方切换项目。" if pet.selected
                                     else "启动一个 Agent 任务后，进展会显示在这里。")
         color = {"出错": "#a43727", "等待确认": "#895816", "等待答复": "#895816",
-                 "暂无新事件": "#756055", "本轮完成": "#765339"}.get(phase, "#98522e")
+                 "暂无新事件": "#756055", "本轮完成": "#346132"}.get(phase, "#98522e")
+        done = phase == "本轮完成"
+        if self.done != done:
+            self.done = done
+            self.setProperty("done", done)
+            self.scale()
+        self.age_label.setText(foot)
+        self.render_header(row.agent if row else "", phase, source, color)
         showing_ai = self.fit_activity(tuple(ai_options(candidate_summary)), tuple(local_options(row, body, phase)))
         if candidate_summary and not showing_ai:
-            source = "本地进展"
-        self.render_header(row.agent if row else "", phase, source, color)
-        self.age_label.setText(foot)
+            self.render_header(row.agent, phase, "本地进展", color)
         self.project.ensurePolished()
-        footer_space = BUBBLE_WIDTH - 20 - self.age_label.sizeHint().width() - 6
+        margins = self.layout().contentsMargins()
+        footer_space = self.width() - margins.left() - margins.right() - self.age_label.sizeHint().width() - 8
         full_name = project + "  ▾"
         metrics = self.project.fontMetrics()
         chip_width = min(footer_space, metrics.horizontalAdvance(full_name) + 12)
@@ -523,18 +643,22 @@ class Pet(QWidget):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowTitle(NAME)
-        self.setFixedSize(OPEN_SIZE)
         self.settings = QSettings("TidePet", "HarnessCompanion")
         self.directory_defaults = default_data_directories()
         self.directory_overrides = {key: str(self.settings.value(pref) or "") for key, pref in DIRECTORY_KEYS.items()}
         self.data_directories = self.resolve_directories(self.directory_overrides)
+        try:
+            self.custom = [tuple(entry) for entry in json.loads(self.settings.value("customAgents", "[]"))]
+            validate_custom(self.custom)
+        except (ValueError, TypeError, AttributeError, OSError, RuntimeError):
+            self.custom = []
         self.selected = self.settings.value("session", "")
         self.base = self.settings.value("api/base", DEFAULT_BASE)
         self.model = self.settings.value("api/model", "")
         self.api_enabled = self.settings.value("api/enabled", False, type=bool)
         self.mail = queue.Queue()
-        self.catalog, self.rows, self.problem = Catalog(), [], ""
-        self.agent_catalog = AgentCatalog(self.data_directories)
+        self.rows, self.problem = [], ""
+        self.agent_catalog = AgentCatalog(self.data_directories, self.custom)
         self.scanning = self.requesting = False
         self.next_scan = 0
         self.generation = 0
@@ -543,6 +667,10 @@ class Pet(QWidget):
 
         self.mascot = Youyou(self)
         self.mascot.move(PET_ORIGIN)
+        self.bursts = {}
+        self.spark_timer = QTimer(self, interval=16, timerType=Qt.PreciseTimer)
+        self.spark_timer.timeout.connect(self.advance_sparks)
+        self.last_scan = None
         self.press_pos = None
         self.dragging = False
         self.cards = {}
@@ -559,12 +687,14 @@ class Pet(QWidget):
         self.card_layout.setContentsMargins(0, 0, 0, 0)
         self.card_layout.setSpacing(6)
         self.stack.setWidget(self.card_panel)
+        self.apply_sizes(self.settings.value("size/pet", 100, type=int),
+                         self.settings.value("size/bubble", 100, type=int), initial=True)
 
         self.icon = QIcon(str(Path(__file__).with_name("youyou.ico")))
         self.setWindowIcon(self.icon)
         self.tray = QSystemTrayIcon(self.icon, self)
         self.menu = QMenu(self)
-        for title, action in [("显示桌宠", self.reveal), ("恢复已收起的气泡", self.restore_cards),
+        for title, action in [("恢复已收起的气泡", self.restore_cards),
                               ("选择监控项目…", self.pick),
                               ("设置…", self.preferences)]:
             self.menu.addAction(title, action)
@@ -572,9 +702,14 @@ class Pet(QWidget):
             self.menu.addAction("隐藏到托盘", self.hide)
         self.menu.addSeparator()
         self.menu.addAction("退出桌宠", self.quit)
-        self.tray.setContextMenu(self.menu)
+        tray_menu = QMenu(self)
+        tray_menu.addAction("显示桌宠", self.reveal)
+        tray_menu.addActions(self.menu.actions())
+        self.tray.setContextMenu(tray_menu)
         self.tray.activated.connect(self.tray_click)
         self.tray.show()
+        self.setFixedSize(max(HALO, self.mascot.width()) + round(BUBBLE_WIDTH * self.sizes[1] / 100) + HALO,
+                          max(148, self.mascot.height()))
         self.shortcut = QShortcut(QKeySequence("Esc"), self, activated=self.hide_bubble)
         screen = QApplication.primaryScreen().availableGeometry()
         pos = self.settings.value("position")
@@ -638,9 +773,23 @@ class Pet(QWidget):
             self.dismissed[key] = card.turn
             self.render()
 
+    def apply_sizes(self, pet, bubble, initial=False):
+        pet = pet if pet in PET_SIZES else 100
+        bubble = bubble if bubble in BUBBLE_SIZES else 100
+        self.sizes = (pet, bubble)
+        self.mascot.setFixedSize(round(112 * pet / 100), round(144 * pet / 100))
+        self.mascot.setVisible(bool(pet))
+        if not initial:
+            for card in self.cards.values():
+                card.scale()
+            if not pet and (not self.stack_open or not self.visible_order):
+                self.restore_cards()
+            else:
+                self.render()
+
     def layout_stack(self):
         anchor = self.pos() + self.mascot.pos()
-        screen = QApplication.screenAt(self.mascot.mapToGlobal(self.mascot.rect().center())) or self.screen()
+        screen = QApplication.screenAt(anchor + self.mascot.rect().center()) or self.screen()
         bounds = screen.availableGeometry()
         show = self.stack_open and bool(self.visible_order)
         self.stack.setVisible(show)
@@ -649,24 +798,82 @@ class Pet(QWidget):
             self.setFixedSize(self.mascot.size())
             self.move(anchor)
             return
-        heights = [self.cards[key].height() for key in self.visible_order]
-        content_height = sum(heights) + 6 * (len(heights) - 1)
-        max_height = max(self.mascot.height(), bounds.height() - 12)
-        height = min(max_height, max(OPEN_SIZE.height(), content_height + 10))
-        needs_scroll = content_height > height - 8
-        scroll_width = self.stack.verticalScrollBar().sizeHint().width() + 2 if needs_scroll else 0
-        self.stack.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn if needs_scroll else Qt.ScrollBarAlwaysOff)
-        scroll_height = min(content_height, height - 8)
-        y = self.mascot.height() - heights[-1]
-        stack_y = min(height - scroll_height - 3, max(2, height - self.mascot.height() + y // 2 - max(0, content_height - heights[-1])))
-        self.card_panel.resize(BUBBLE_WIDTH, content_height)
-        self.stack.setGeometry(STACK_X, stack_y, BUBBLE_WIDTH + scroll_width, scroll_height)
-        self.setFixedSize(OPEN_SIZE.width() + scroll_width, height)
-        mascot_y = height - self.mascot.height() - 2
+        cards = [self.cards[key] for key in self.visible_order]
+        content = sum(card.height() for card in cards) + self.card_layout.spacing() * (len(cards) - 1)
+        viewport = min(content, bounds.height() - 2 * HALO)
+        scrolling = content > viewport
+        bar = self.stack.verticalScrollBar()
+        self.stack.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn if scrolling else Qt.ScrollBarAlwaysOff)
+        width = cards[0].width()
+        x = max(HALO, self.mascot.width())
+        y = (self.mascot.height() - cards[-1].height()) // 2
+        mascot_y = max(0, HALO + viewport - cards[-1].height() - y)
+        stack_y = mascot_y + y + cards[-1].height() - viewport
+        if not self.sizes[0]:
+            stack_y, mascot_y = HALO, HALO + viewport - cards[-1].height()
+        self.card_panel.resize(width, content)
+        self.stack.setGeometry(x, stack_y, width + (bar.sizeHint().width() + 2 if scrolling else 0), viewport)
+        self.setFixedSize(x + self.stack.width() + HALO,
+                          max(mascot_y + self.mascot.height(), stack_y + viewport + HALO))
         self.mascot.move(0, mascot_y)
         pos = anchor - QPoint(0, mascot_y)
         self.move(max(bounds.left(), min(pos.x(), bounds.right() - self.width() + 1)),
                   max(bounds.top(), min(pos.y(), bounds.bottom() - self.height() + 1)))
+
+    def completed(self, rows, now):
+        # Include short turns that started and finished between consecutive scans.
+        finished = set()
+        if self.last_scan is not None:
+            previous = {row.id: row for row in self.rows}
+            for row in rows:
+                if row.phase != "本轮完成" or row.depth:
+                    continue
+                old = previous.get(row.id)
+                if (old and (old.active or row.turn > old.turn)) or (not old and row.stamp >= self.last_scan):
+                    finished.add(row.id)
+        self.last_scan = now
+        return finished
+
+    def advance_sparks(self):
+        now = time.monotonic()
+        self.bursts = {key: start for key, start in self.bursts.items()
+                       if now - start < 1.25 and key in self.cards and self.cards[key].done
+                       and self.stack.isVisible()}
+        if not self.bursts:
+            self.spark_timer.stop()
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.bursts:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        now = time.monotonic()
+        for key, start in self.bursts.items():
+            card = self.cards.get(key)
+            if not card or not card.done or card.visibleRegion().isEmpty():
+                continue
+            rect = card.rect().translated(card.mapTo(self, QPoint()))
+            for i in range(22):
+                t = (now - start - (i % 4) * .055) / 1.08
+                if not 0 < t < 1:
+                    continue
+                angle = math.tau * (i + .32) / 22
+                dx, dy = math.cos(angle), math.sin(angle)
+                distance = (17 + (i * 7) % 11) * (1 - (1 - t) ** 3)
+                edge = max(abs(dx), abs(dy))
+                x = rect.center().x() + dx * (rect.width() / 2 + distance) / edge
+                y = rect.center().y() + dy * (rect.height() / 2 + distance) / edge + 4*t*t
+                painter.setOpacity(min(1, 12*t, (1-t)*1.7))
+                painter.setBrush(QColor(("#ffc457", "#a6ce79", "#ff9964")[i % 3]))
+                painter.setPen(QPen(QColor("#fff4ce"), 1))
+                radius = (1 - t * .55) * (2.8 if i % 2 else 6)
+                if i % 2:
+                    painter.drawEllipse(QPointF(x, y), radius, radius)
+                else:
+                    painter.drawPolygon(QPolygonF([QPointF(x + radius*a, y + radius*b)
+                        for a, b in ((0,-1),(.26,-.26),(1,0),(.26,.26),(0,1),(-.26,.26),(-1,0),(-.26,-.26))]))
+        painter.end()
 
     def contextMenuEvent(self, event):
         self.menu.popup(event.globalPos())
@@ -692,46 +899,49 @@ class Pet(QWidget):
 
     def preferences(self):
         self.reveal()
-        if self.options is None or not self.options.isVisible():
+        if self.options is None:
             self.options = Settings(self)
+            self.options.finished.connect(self.options_closed)
+            bounds = self.screen().availableGeometry()
+            self.options.move(bounds.center() - self.options.rect().center())
         self.options.show()
         self.options.raise_()
         self.options.activateWindow()
+
+    def options_closed(self):
+        self.options = None
 
     def select(self, sid):
         self.selected = sid
         self.settings.setValue("session", sid)
         self.dismissed.pop(sid, None)
         self.stack_open = True
-        self.invalidate()
-        self.render()
-
-    def invalidate(self):
         self.generation += 1
+        self.render()
 
     def resolve_directories(self, overrides):
         return {key: data_path(overrides[key]) if overrides[key] else default
                 for key, default in self.directory_defaults.items()}
 
-    def configure_directories(self, overrides):
+    def configure_directories(self, overrides, custom):
         directories = self.resolve_directories(overrides)
         changed = {agent for key, agent, _, _, _ in DATA_SOURCES if directories[key] != self.data_directories[key]}
+        changed.update(name for name, *_ in set(self.custom) ^ set(custom))
+        self.settings.setValue("customAgents", json.dumps(custom, ensure_ascii=False))
+        self.custom = custom
         for key, pref in DIRECTORY_KEYS.items():
             if overrides[key]:
                 self.settings.setValue(pref, overrides[key])
             else:
                 self.settings.remove(pref)
-        self.settings.sync()
-        if self.settings.status() != QSettings.NoError:
-            raise OSError("Windows 设置写入失败。")
         self.directory_overrides = overrides
         if not changed:
             return
         self.data_directories = directories
-        if "DeepSeek" in changed:
-            self.catalog = Catalog()
-        if changed - {"DeepSeek"}:
-            self.agent_catalog = AgentCatalog(directories)
+        self.agent_catalog = AgentCatalog(directories, custom)
+        for row in self.rows:
+            if row.agent in changed:
+                self.dismissed.pop(row.id, None)
         self.rows = [row for row in self.rows if row.agent not in changed]
         self.loaded = bool(self.rows)
         self.problem = ""
@@ -740,36 +950,34 @@ class Pet(QWidget):
             self.selected = ""
             self.settings.remove("session")
         self.next_scan = 0
-        self.invalidate()
+        self.generation += 1
         if self.picker and self.picker.isVisible():
             self.picker.refresh()
-        self.render()
 
-    def configure(self, enabled, base, model):
+    def configure(self, enabled, base, model, key_changed):
+        if (enabled, base, model) == (self.api_enabled, self.base, self.model) and not key_changed:
+            self.render()
+            return
         self.api_enabled, self.base, self.model = enabled, base, model
         for key, value in (("api/enabled", enabled), ("api/base", base), ("api/model", model)):
             self.settings.setValue(key, value)
-        self.invalidate()
+        self.generation += 1
+        for card in self.cards.values():
+            card.next_request = 0
         self.render()
 
     def scan(self):
         self.scanning = True
-        directories, catalog, agents = self.data_directories, self.catalog, self.agent_catalog
+        agents = self.agent_catalog
 
         def work():
             try:
-                rows, problem = catalog.scan(directories["deepseek"])
+                rows, failures = agents.scan()
+                rows.sort(key=lambda row: row.stamp, reverse=True)
+                problem = f"{failures} 项会话记录暂时无法读取" if failures else ""
             except Exception:
-                rows, problem = [], "暂时无法读取 DeepSeek 会话。"
-            try:
-                others, failures = agents.scan()
-                rows.extend(others)
-                if failures:
-                    problem = " · ".join(x for x in (problem, f"{failures} 个其它 Agent 记录暂时无法读取") if x)
-            except Exception:
-                problem = " · ".join(x for x in (problem, "暂时无法读取其它 Agent 会话") if x)
-            rows = sorted((copy.copy(row) for row in rows), key=lambda row: row.stamp, reverse=True)
-            self.mail.put(("scan", (directories, rows, problem)))
+                rows, problem = [], "暂时无法读取 Agent 会话。"
+            self.mail.put(("scan", (agents, rows, problem)))
         threading.Thread(target=work, daemon=True).start()
 
     def ask_api(self, token, facts):
@@ -789,12 +997,14 @@ class Pet(QWidget):
         threading.Thread(target=work, daemon=True).start()
 
     def tick(self):
+        finished = set()
         while not self.mail.empty():
             kind, payload = self.mail.get_nowait()
             if kind == "scan":
                 self.scanning = False
-                directories, rows, problem = payload
-                if directories is self.data_directories:
+                agents, rows, problem = payload
+                if agents is self.agent_catalog:
+                    finished = self.completed(rows, time.time())
                     self.rows, self.problem, self.loaded = rows, problem, True
                     self.next_scan = time.monotonic() + 2
                 if self.picker and self.picker.isVisible():
@@ -812,14 +1022,19 @@ class Pet(QWidget):
                         card.summary_at = time.monotonic()
         if not self.scanning and time.monotonic() >= self.next_scan:
             self.scan()
-        self.render()
+        self.render(finished)
+        if finished and self.stack.isVisible():
+            for key in finished & self.cards.keys():
+                self.bursts[key] = time.monotonic()
+            if self.bursts:
+                self.spark_timer.start()
 
-    def render(self):
+    def render(self, finished=()):
         now = time.time()
         pinned = next((row for row in self.rows if row.id == self.selected), None)
         running = [row for row in self.rows if row.depth == 0 and row.active and (
             now - row.stamp < 300 or (row.id in self.visible_order and now - row.stamp < 1800))]
-        recent = [row for row in self.rows if row.id in self.visible_order and now - row.stamp < 90]
+        recent = [row for row in self.rows if row.id in finished or (row.id in self.visible_order and now - row.stamp < 90)]
         chosen = {row.id: row for row in (*running, *recent)}
         if pinned:
             chosen[pinned.id] = pinned
