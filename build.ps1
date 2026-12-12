@@ -6,7 +6,7 @@ try {
     $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
     $env:Path = "$(Split-Path $python);$env:SystemRoot\System32;$env:SystemRoot"
     & $python -m PyInstaller --clean --noconfirm --onefile --windowed --noupx `
-        --name Youyou --icon youyou.ico `
+        --name Youyou --icon youyou.ico --hidden-import win32timezone `
         --add-data "youyou.png:." --add-data "youyou-alert.png:." `
         --add-data "youyou.ico:." companion.pyw
     if ($LASTEXITCODE) { throw 'PyInstaller failed' }
