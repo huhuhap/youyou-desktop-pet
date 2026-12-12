@@ -220,7 +220,7 @@ class MonitorTest(unittest.TestCase):
             pet.timer.stop()
             pet.preferences()
             dirs = pet.options
-            dirs.nav.setCurrentRow(1)
+            dirs.nav.button(1).click()
             self.assertTrue(dirs.scroll.isVisible())
             self.assertEqual(dirs.fields["deepseek"].text(), str(home))
             self.assertEqual(set(dirs.fields), {"deepseek", "claude", "codex", "workbuddy", "antigravity"})
@@ -243,7 +243,7 @@ class MonitorTest(unittest.TestCase):
 
             pet.preferences()
             dirs = pet.options
-            dirs.nav.setCurrentRow(1)
+            dirs.nav.button(1).click()
             dirs.restore_defaults()
             self.assertFalse(dirs.fields["claude"].text())
             dirs.reject()
@@ -277,8 +277,26 @@ class MonitorTest(unittest.TestCase):
             pet.preferences()
             self.assertTrue(pet.options.isVisible())
             app.processEvents()
-            footer_gap = pet.options.height() - pet.options.buttons.geometry().bottom() - 1
-            self.assertLessEqual(footer_gap, 12)
+            opts = pet.options
+            self.assertFalse(opts.buttons.isVisible())
+            original = opts.frameGeometry()
+            for text in opts.pages[0].findChildren(module["QLabel"]):
+                if text.objectName() != "heading":
+                    self.assertEqual(text.font().pointSize(), opts.base.font().pointSize())
+            for page in (1, 2):
+                opts.nav.button(page).click()
+                app.processEvents()
+                self.assertTrue(opts.buttons.isVisible())
+                self.assertEqual(opts.frameGeometry(), original)
+                self.assertEqual(opts.add_agent.isVisible(), page == 1)
+                self.assertEqual(opts.test_api.isVisible(), page == 2)
+                if page == 1:
+                    opts.add_agent.click()
+                    app.processEvents()
+                    self.assertEqual(opts.frameGeometry(), original)
+            opts.nav.button(0).click()
+            app.processEvents()
+            self.assertEqual(opts.frameGeometry(), original)
             self.assertEqual([c.text() for c in pet.options.findChildren(QCheckBox)], ["使用 API 生成简短进展"])
             pet.options.reject()
             pet.next_scan = float("inf")
@@ -379,6 +397,7 @@ class MonitorTest(unittest.TestCase):
             app.sendEvent(sprite, QContextMenuEvent(QContextMenuEvent.Mouse, center, sprite.mapToGlobal(center)))
             self.assertTrue(pet.menu.isVisible())
             self.assertNotIn("显示桌宠", [a.text() for a in pet.menu.actions()])
+            self.assertNotIn("恢复已收起的气泡", [a.text() for a in pet.menu.actions()])
             self.assertIn("显示桌宠", [a.text() for a in pet.tray.contextMenu().actions()])
             action = next(a for a in pet.menu.actions() if a.text() == "退出桌宠")
             with patch.object(QApplication, "quit") as quit_app:
@@ -400,7 +419,10 @@ class MonitorTest(unittest.TestCase):
             self.assertFalse(fit_card.toolTip())
             close_card()
             self.assertEqual(pet.visible_order, ["Claude Code", "Codex", "WorkBuddy"])
-            pet.rows[0].turn += 1
+            pet.tray_reveal()
+            self.assertEqual(len(pet.visible_order), 4)
+            close_card()
+            next(row for row in pet.rows if row.id in pet.dismissed).turn += 1
             pet.render()
             self.assertEqual(len(pet.visible_order), 4)
             pet.hide()
@@ -523,7 +545,7 @@ class MonitorTest(unittest.TestCase):
                 self.assertEqual((row.phase, row.turn), (phase, turn))
                 self.assertGreater(row.stamp, 0)
 
-    def test_scale_preview_persistence_and_completion(self):
+    def test_slider_persistence_and_completion(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import QSettings
         from PySide6.QtWidgets import QApplication
@@ -545,16 +567,28 @@ class MonitorTest(unittest.TestCase):
             pet = launch()
             pet.preferences()
             opts = pet.options
-            opts.scales[0].button(0).click()
-            opts.scales[1].button(150).click()
-            self.assertTrue(pet.mascot.isHidden())
-            self.assertEqual(pet.cards[""].width(), 339)
+            opts.scales[0].setValue(73)
+            opts.scales[1].setValue(117)
+            self.assertEqual(pet.sizes, (73, 117))
+            self.assertEqual(pet.cards[""].width(), 264)
+            self.assertEqual(pet.mascot.width(), 82)
             opts.reject()
-            self.assertEqual(pet.sizes, (100, 100))
+            self.assertEqual(pet.sizes, (73, 117))
+            pet.hide()
+            pet.tray.hide()
+            pet = launch()
+            self.assertEqual(pet.sizes, (73, 117))
             pet.preferences()
             opts = pet.options
-            opts.scales[0].button(0).click()
-            opts.scales[1].button(85).click()
+            self.assertEqual([s.value() for s in opts.scales], [73, 117])
+            opts.reset_sizes()
+            self.assertEqual(pet.sizes, (100, 100))
+            opts.scales[0].setValue(0)
+            opts.scales[1].setValue(150)
+            self.assertTrue(pet.mascot.isHidden())
+            self.assertEqual(pet.cards[""].width(), 339)
+            opts.scales[1].setValue(85)
+            opts.nav.button(1).click()
             opts.add_source("日报", "jsonl", tmp)
             opts.save()
             pet.hide()

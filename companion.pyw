@@ -14,7 +14,7 @@ from PySide6.QtCore import QLockFile, QPoint, QPointF, QSettings, QSize, QStanda
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen, QPolygonF, QShortcut, QKeySequence,
                            QTextLayout, QTextOption)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QStackedWidget, QDialog, QDialogButtonBox, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QSlider, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate,
     QSystemTrayIcon, QVBoxLayout, QWidget)
@@ -38,11 +38,19 @@ STYLE = """
 QDialog, QMenu { background: #fff3e2; color: #4a3029; }
 QLabel, QCheckBox { color: #4a3029; }
 QLabel#hint { color: #785c4c; }
-QLabel#heading { font-size: 19px; font-weight: bold; color: #703e29; }
-QLabel#section { font-size: 14px; font-weight: bold; }
-QListWidget#sidebar { background: #f8e5ce; border: none; padding: 6px; }
-QListWidget#sidebar::item { padding-left: 10px; border-radius: 7px; }
-QListWidget#sidebar::item:selected, QPushButton:checked { background: #915335; color: #fffaf1; }
+QLabel#heading { font-size: 14px; font-weight: bold; color: #703e29; }
+QFrame#sidebar { background: #f8e5ce; border-radius: 10px; }
+QFrame#sidebar QPushButton { background: transparent; color: #69412d; padding: 11px 12px;
+  text-align: left; border: none; border-radius: 7px; }
+QFrame#sidebar QPushButton:hover { background: #f0d5b7; }
+QFrame#sidebar QPushButton:checked { background: #915335; color: #fffaf1; }
+QLabel#percent { color: #914725; }
+QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #ead2b7; }
+QSlider::sub-page:horizontal { border-radius: 3px; background: #c6733c; }
+QSlider::handle:horizontal { background: #fffaf1; border: 3px solid #ac572b;
+  width: 12px; margin: -6px 0; border-radius: 9px; }
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:pressed { background: #fbd0a1; }
+QSlider::handle:horizontal:focus { border-color: #843f20; }
 QComboBox, QLineEdit, QListWidget { background: #fffbf5; color: #4a3029; border: 1px solid #d6b99c;
   border-radius: 8px; padding: 6px 9px; selection-background-color: #955337; selection-color: white; }
 QLineEdit:focus, QListWidget:focus { border-color: #a65f39; }
@@ -214,8 +222,7 @@ class Picker(QDialog):
             self.accept()
 
 
-PET_SIZES = (0, 60, 80, 100, 125, 150)
-BUBBLE_SIZES = (85, 100, 115, 130, 150)
+SIZE_RANGES = ((0, 150), (85, 150))
 
 
 class Settings(QDialog):
@@ -224,79 +231,126 @@ class Settings(QDialog):
         self.pet = pet
         self.setWindowTitle("桌宠设置")
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.resize(740, 464)
-        self.original_sizes = pet.sizes
-        self.original_position = pet.expanded_position()
-        self.rejected.connect(self.cancel_preview)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 10)
-        main = QHBoxLayout()
-        main.setSpacing(18)
-        layout.addLayout(main, 1)
-        self.nav = QListWidget(objectName="sidebar")
-        self.nav.setFixedWidth(126)
-        for name in ("外观大小", "数据目录", "API 摘要"):
-            item = QListWidgetItem(name, self.nav)
-            item.setSizeHint(QSize(108, 44))
-        self.nav.setSpacing(2)
-        main.addWidget(self.nav)
-        self.pages = QStackedWidget()
-        main.addWidget(self.pages, 1)
-        self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
-        for title, build in (("外观大小", self.appearance), ("Agent 数据目录", self.directories),
-                             ("API 摘要", self.api)):
+        self.setFixedSize(674, 290)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 12, 18, 12)
+        layout.setSpacing(18)
+        sidebar = QFrame(objectName="sidebar")
+        sidebar.setFixedWidth(118)
+        nav_box = QVBoxLayout(sidebar)
+        nav_box.setContentsMargins(6, 6, 6, 6)
+        nav_box.setSpacing(4)
+        self.nav = QButtonGroup(self)
+        layout.addWidget(sidebar)
+        content = QWidget()
+        body = QVBoxLayout(content)
+        body.setContentsMargins(0, 4, 0, 2)
+        body.setSpacing(10)
+        layout.addWidget(content)
+        self.pages = []
+        self.enabled = QCheckBox("使用 API 生成简短进展")
+        self.enabled.setChecked(pet.api_enabled)
+        header_actions = (
+            button("恢复默认", "桌宠和气泡均恢复为 100%", self.reset_sizes),
+            button("重置内置目录", "内置 Agent 使用默认目录", self.restore_defaults),
+            self.enabled,
+        )
+        for index, (title, build) in enumerate((("外观大小", self.appearance), ("数据目录", self.directories),
+                                                ("API 摘要", self.api))):
+            item = QPushButton(title, checkable=True, autoDefault=False)
+            item.setCursor(Qt.PointingHandCursor)
+            self.nav.addButton(item, index)
+            nav_box.addWidget(item)
             page = QWidget()
             box = QVBoxLayout(page)
-            box.setContentsMargins(0, 8, 0, 4)
-            box.setSpacing(12)
-            box.addWidget(label(title, "heading"))
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(10)
+            heading = QHBoxLayout()
+            heading.addWidget(label("Agent 数据目录" if index == 1 else title, "heading"))
+            heading.addStretch()
+            heading.addWidget(header_actions[index])
+            box.addLayout(heading)
             build(box)
-            self.pages.addWidget(page)
-        self.nav.setCurrentRow(0)
+            body.addWidget(page)
+            self.pages.append(page)
+        nav_box.addStretch()
         self.buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         self.buttons.button(QDialogButtonBox.Save).setText("保存")
         self.buttons.button(QDialogButtonBox.Save).setStyleSheet(PRIMARY_BUTTON_STYLE)
         self.buttons.button(QDialogButtonBox.Cancel).setText("取消")
         self.buttons.accepted.connect(self.save)
         self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
+        self.footer = QWidget()
+        actions = QHBoxLayout(self.footer)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.add_agent = button("＋ 添加 Agent", "添加自定义 Agent", lambda: self.add_source())
+        self.test_api = button("测试连接", "使用示例任务测试连接", self.test_connection)
+        actions.addWidget(self.add_agent)
+        actions.addWidget(self.test_api)
+        actions.addStretch()
+        actions.addWidget(self.buttons)
+        body.addWidget(self.footer)
+        self.nav.idClicked.connect(self.show_page)
+        self.show_page(0)
+
+    def show_page(self, index):
+        self.nav.button(index).setChecked(True)
+        for i, page in enumerate(self.pages):
+            page.setVisible(i == index)
+        self.footer.setVisible(index != 0)
+        self.add_agent.setVisible(index == 1)
+        self.test_api.setVisible(index == 2)
 
     def appearance(self, box):
-        self.scales = []
-        for title, values, current in zip(("桌宠大小", "气泡大小"), (PET_SIZES, BUBBLE_SIZES), self.pet.sizes):
-            box.addWidget(label(title, "section"))
-            row = QHBoxLayout()
-            group = QButtonGroup(self)
-            self.scales.append(group)
-            for value in values:
-                item = QPushButton(f"{value}%" if value else "无")
-                item.setCheckable(True)
-                item.setChecked(value == current)
-                item.setCursor(Qt.PointingHandCursor)
-                group.addButton(item, value)
-                row.addWidget(item, 1)
-            group.idClicked.connect(self.preview)
-            box.addLayout(row)
-        box.addWidget(label("选择档位可在桌面预览。取消会恢复原来的大小。", "hint"))
-        box.addWidget(label("选「无」时只显示气泡。收起后，单击托盘图标可重新展开。", "hint"))
+        box.setSpacing(10)
         box.addStretch()
+        self.scales = []
+        for title, limits, current in zip(("桌宠大小", "气泡大小"), SIZE_RANGES, self.pet.sizes):
+            group = QVBoxLayout()
+            group.setSpacing(4)
+            heading = QHBoxLayout()
+            heading.addWidget(label(title))
+            heading.addStretch()
+            value = label("", "percent")
+            heading.addWidget(value)
+            group.addLayout(heading)
+            slider = QSlider(Qt.Horizontal)
+            slider.setAccessibleName(title)
+            slider.setRange(*limits)
+            slider.setFixedHeight(26)
+            slider.setCursor(Qt.PointingHandCursor)
+            slider.setValue(current)
+            self.scales.append(slider)
+            group.addWidget(slider)
+            ends = QHBoxLayout()
+            ends.addWidget(label("无" if not limits[0] else f"{limits[0]}%", "hint"))
+            ends.addStretch()
+            ends.addWidget(label(f"{limits[1]}%", "hint"))
+            group.addLayout(ends)
+            box.addLayout(group)
+            box.addStretch()
+            value.setText(f"{current}%" if current else "无")
+            slider.valueChanged.connect(lambda n, out=value: out.setText(f"{n}%" if n else "无"))
+            slider.valueChanged.connect(self.resize_pet)
+        box.addWidget(label("拖动即生效并自动保存。将桌宠调到「无」可只显示气泡。", "hint"))
 
-    def cancel_preview(self):
-        if self.pet.sizes != self.original_sizes:
-            self.pet.apply_sizes(*self.original_sizes)
-            self.pet.move(self.pet.pos() + self.original_position - self.pet.expanded_position())
+    def resize_pet(self):
+        self.pet.apply_sizes(*(slider.value() for slider in self.scales))
 
-    def preview(self):
-        self.pet.apply_sizes(*(group.checkedId() for group in self.scales))
+    def reset_sizes(self):
+        for slider in self.scales:
+            slider.setValue(100)
 
     def directories(self, box):
         box.addWidget(label("内置 Agent 留空使用默认值。自定义 Agent 请选日志格式和对应目录。", "hint"))
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet("QLineEdit, QComboBox, QPushButton { padding-top: 4px; padding-bottom: 4px; }")
         panel = QWidget()
         self.sources = QVBoxLayout(panel)
         self.sources.setContentsMargins(0, 0, 12, 0)
+        self.sources.setSpacing(4)
         self.sources.setAlignment(Qt.AlignTop)
         self.scroll.setWidget(panel)
         box.addWidget(self.scroll, 1)
@@ -311,11 +365,6 @@ class Settings(QDialog):
             self.sources.addLayout(row)
         for entry in self.pet.custom:
             self.add_source(*entry)
-        tools = QHBoxLayout()
-        tools.addWidget(button("＋ 添加 Agent", "添加自定义 Agent", lambda: self.add_source()))
-        tools.addStretch()
-        tools.addWidget(button("重置内置目录", "内置 Agent 使用默认目录", self.restore_defaults))
-        box.addLayout(tools)
 
     def directory_field(self, row, value, placeholder):
         field = QLineEdit(value, placeholderText=placeholder)
@@ -352,7 +401,7 @@ class Settings(QDialog):
         field = self.directory_field(path_row, directory, "")
         field.setPlaceholderText("数据根目录")
         box.addLayout(path_row)
-        hint = label('通用格式每个会话一个文件，每行一条记录，如 {"status":"running","message":"整理报表"}', "hint")
+        hint = label('每个会话一个文件，每行一条记录，如 {"status":"running","message":"整理报表"}', "hint")
         hint.setWordWrap(True)
         hint.setVisible(kind == "jsonl")
         formats.currentIndexChanged.connect(lambda: hint.setVisible(formats.currentData() == "jsonl"))
@@ -370,11 +419,8 @@ class Settings(QDialog):
     def api(self, box):
         pet = self.pet
         form = QFormLayout()
-        form.setVerticalSpacing(12)
+        form.setVerticalSpacing(10)
         box.addLayout(form)
-        self.enabled = QCheckBox("使用 API 生成简短进展")
-        self.enabled.setChecked(pet.api_enabled)
-        form.addRow(self.enabled)
         hint = label("适用于所有已接入的 Agent。启用后，可见气泡对应会话的任务要求、公开进展摘录、"
                      "计划和近期操作摘要会发送至下方地址。", "hint")
         hint.setWordWrap(True)
@@ -391,8 +437,6 @@ class Settings(QDialog):
         form.addRow("API Key", self.secret)
         note = label("密钥按地址保存在 Windows 凭据管理器中。", "hint")
         form.addRow(note)
-        form.addRow(button("测试连接", "使用示例任务测试连接", self.test_connection))
-        box.addStretch()
 
     def load_key(self):
         try:
@@ -409,7 +453,7 @@ class Settings(QDialog):
             validate_custom(custom)
             self.pet.resolve_directories(overrides)
         except (ValueError, OSError, RuntimeError) as exc:
-            self.nav.setCurrentRow(1)
+            self.show_page(1)
             QMessageBox.warning(self, NAME, str(exc))
             return
         base, model = self.base.text().strip(), self.model.text().strip()
@@ -423,8 +467,6 @@ class Settings(QDialog):
             if (overrides, custom) != (self.pet.directory_overrides, self.pet.custom):
                 self.pet.configure_directories(overrides, custom)
             self.pet.configure(self.enabled.isChecked(), base, model, self.secret.isModified())
-            for key, value in zip(("pet", "bubble"), self.pet.sizes):
-                self.pet.settings.setValue("size/" + key, value)
             self.pet.settings.sync()
             if self.pet.settings.status() != QSettings.NoError:
                 raise OSError("Windows 设置写入失败。")
@@ -487,8 +529,8 @@ class TaskCard(QFrame):
         footer.addWidget(self.age_label)
         box.addLayout(footer)
 
-    def scale(self):
-        ratio = self.pet.sizes[1] / 100
+    def scale(self, percent):
+        ratio = percent / 100
         def px(value):
             return round(value * ratio)
         self.setFixedWidth(px(BUBBLE_WIDTH))
@@ -620,7 +662,7 @@ class TaskCard(QFrame):
         if self.done != done:
             self.done = done
             self.setProperty("done", done)
-            self.scale()
+            self.scale(self.pet.sizes[1])
         self.age_label.setText(foot)
         self.render_header(row.agent if row else "", phase, source, color)
         showing_ai = self.fit_activity(tuple(ai_options(candidate_summary)), tuple(local_options(row, body, phase)))
@@ -694,16 +736,14 @@ class Pet(QWidget):
         self.setWindowIcon(self.icon)
         self.tray = QSystemTrayIcon(self.icon, self)
         self.menu = QMenu(self)
-        for title, action in [("恢复已收起的气泡", self.restore_cards),
-                              ("选择监控项目…", self.pick),
-                              ("设置…", self.preferences)]:
-            self.menu.addAction(title, action)
+        self.menu.addAction("选择监控项目…", self.pick)
+        self.menu.addAction("设置…", self.preferences)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.menu.addAction("隐藏到托盘", self.hide)
         self.menu.addSeparator()
         self.menu.addAction("退出桌宠", self.quit)
         tray_menu = QMenu(self)
-        tray_menu.addAction("显示桌宠", self.reveal)
+        tray_menu.addAction("显示桌宠", self.tray_reveal)
         tray_menu.addActions(self.menu.actions())
         self.tray.setContextMenu(tray_menu)
         self.tray.activated.connect(self.tray_click)
@@ -774,14 +814,21 @@ class Pet(QWidget):
             self.render()
 
     def apply_sizes(self, pet, bubble, initial=False):
-        pet = pet if pet in PET_SIZES else 100
-        bubble = bubble if bubble in BUBBLE_SIZES else 100
+        pet, bubble = (value if low <= value <= high else 100
+                       for value, (low, high) in zip((pet, bubble), SIZE_RANGES))
+        if not initial:
+            if self.sizes == (pet, bubble):
+                return
+            if self.sizes[0] != pet:
+                self.settings.setValue("size/pet", pet)
+            if self.sizes[1] != bubble:
+                self.settings.setValue("size/bubble", bubble)
+                for card in self.cards.values():
+                    card.scale(bubble)
         self.sizes = (pet, bubble)
         self.mascot.setFixedSize(round(112 * pet / 100), round(144 * pet / 100))
         self.mascot.setVisible(bool(pet))
         if not initial:
-            for card in self.cards.values():
-                card.scale()
             if not pet and (not self.stack_open or not self.visible_order):
                 self.restore_cards()
             else:
@@ -884,9 +931,14 @@ class Pet(QWidget):
         self.raise_()
         self.activateWindow()
 
+    def tray_reveal(self):
+        self.dismissed.clear()
+        self.reveal()
+        self.render()
+
     def tray_click(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
-            self.reveal()
+            self.tray_reveal()
 
     def pick(self):
         self.reveal()
@@ -903,7 +955,19 @@ class Pet(QWidget):
             self.options = Settings(self)
             self.options.finished.connect(self.options_closed)
             bounds = self.screen().availableGeometry()
-            self.options.move(bounds.center() - self.options.rect().center())
+            # Keep the live preview visible when the pet is near the screen center.
+            rect = self.options.rect()
+            rect.moveCenter(bounds.center())
+            if rect.intersects(self.geometry()):
+                if self.x() - bounds.left() > rect.width():
+                    rect.moveRight(self.x() - 1)
+                elif bounds.right() - self.geometry().right() > rect.width():
+                    rect.moveLeft(self.geometry().right() + 1)
+                elif self.y() - bounds.top() > rect.height() + 40:
+                    rect.moveBottom(self.y() - 40)
+                elif bounds.bottom() - self.geometry().bottom() > rect.height() + 40:
+                    rect.moveTop(self.geometry().bottom() + 1)
+            self.options.move(rect.topLeft())
         self.options.show()
         self.options.raise_()
         self.options.activateWindow()
